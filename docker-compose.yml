@@ -76,6 +76,8 @@ services:
     restart: unless-stopped
     environment:
       SCAN_WORKERS: ${SCAN_WORKERS:-3}
+      MAX_CONCURRENT_TASKS_PER_DOMAIN: ${MAX_CONCURRENT_TASKS_PER_DOMAIN:-2}
+      MAX_CONCURRENT_DOMAINS: ${MAX_CONCURRENT_DOMAINS:-2}
       TZ: Europe/Paris
       PGTZ: Europe/Paris
       PGHOST: db
@@ -86,6 +88,20 @@ services:
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?definir REDIS_PASSWORD dans le fichier .env}@redis:6379/0
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?definir REDIS_PASSWORD dans le fichier .env}@redis:6379/1
       WAPITI_ENDPOINT_IP: "172.20.0.5"
+      FFUF_RATE: ${FFUF_RATE:-20}
+      FFUF_THREADS: ${FFUF_THREADS:-10}
+      TOR_BASE_PORT: ${TOR_BASE_PORT:-9050}
+      WPSCAN_API_TOKEN: ${WPSCAN_API_TOKEN:-}
+      # Caido (proxy d'interception, optionnel) — cf. CAIDO_ENABLED dans config.py
+      CAIDO_ENABLED: ${CAIDO_ENABLED:-}
+      CAIDO_PROXY_URL: ${CAIDO_PROXY_URL:-}
+      CAIDO_GRAPHQL_URL: ${CAIDO_GRAPHQL_URL:-}
+      CAIDO_PAT: ${CAIDO_PAT:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "6"
+          memory: 3g
     depends_on:
       db:
         condition: service_healthy
@@ -93,10 +109,15 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8766:8766"
+      # (l'instance Tor dédiée à Caido, index 0 du pool, est jointe directement via
+      # l'IP du conteneur sur le bridge Docker — pas de port publié, docker-proxy
+      # casse la négociation SOCKS5 sur un port publié 127.0.0.1:port:port)
     volumes:
       - pentest-reports:/reports
       - osint-uploads:/osint
       - seclists-data:/usr/share/seclists
+      # Décommenter et exporter le CA de Caido (compte -> CA Certificate -> Download) pour activer CAIDO_ENABLED :
+      - ./certs/caido-ca.crt:/certs/caido-ca.crt:ro
     networks: [default, lab]
     tty: true
 

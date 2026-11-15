@@ -1,9 +1,10 @@
-from celery import chain, chord, group
+from celery import chain
 
 from penforge import config
 from penforge.pentest.steps import STEPS, STEP_LABEL
 from penforge.db import scans as _db_scans
-from penforge.worker.tasks import run_step_task, finalize_scan, recompute_counts, fail_scan
+from penforge.db import domain_slots as _db_domain_slots
+from penforge.worker.tasks import run_step_task, recompute_counts, run_wave
 
 # Phase 1 : reconnaissance passive/réseau, doit se terminer avant les outils web
 PHASE1_STEPS = frozenset({"subfinder", "nmap", "whois", "theharvester"})
@@ -22,74 +23,36 @@ def _celery_priority(db_priority):
     return 10 - max(1, min(9, db_priority))
 
 
-def _build_branch(start, remaining, handled, sig):
-    chain_sigs = [sig(start)]
-    handled.add(start)
-    current_children = [c for c in STEP_DEPENDENCIES.get(start, ()) if c in remaining and c not in handled]
-    while len(current_children) == 1:
-        child = current_children[0]
-        chain_sigs.append(sig(child))
-        handled.add(child)
-        current_children = [c for c in STEP_DEPENDENCIES.get(child, ()) if c in remaining and c not in handled]
-    if current_children:
-        handled.update(current_children)
-        return chain(*chain_sigs, group(*(sig(c) for c in current_children)))
-    return chain_sigs[0] if len(chain_sigs) == 1 else chain(*chain_sigs)
+def _plan_waves(step_ids, capacity):
+    """Découpe les étapes en vagues successives. Une vague ne contient que des étapes dont tous les
+    parents sont terminés (STEP_DEPENDENCIES ; toute étape de phase 2 attend la phase 1) et au plus
+    `capacity` étapes en parallèle. Calcul fait à la planification, les vagues sont ensuite exécutées
+    par run_wave sans imbriquer de chords (une imbrication profonde fait exploser la mémoire de Celery)."""
+    parents = {s: set() for s in step_ids}
+    for parent, children in STEP_DEPENDENCIES.items():
+        for child in children:
+            if parent in parents and child in parents:
+                parents[child].add(parent)
+    for s in step_ids:
+        if s not in PHASE1_STEPS:
+            parents[s].update(p for p in step_ids if p in PHASE1_STEPS)
+
+    remaining, done, waves = list(step_ids), set(), []
+    while remaining:
+        ready = [s for s in remaining if parents[s] <= done]
+        if not ready:
+            raise ValueError(f"dépendances circulaires parmi les étapes : {remaining}")
+        wave = ready[:capacity]
+        waves.append(wave)
+        done.update(wave)
+        remaining = [s for s in remaining if s not in done]
+    return waves
 
 
-def _build_web_branches(step_ids, sig):
-    """Branches parallèles respectant les dépendances STEP_DEPENDENCIES."""
-    remaining = set(step_ids)
-    branches, handled = [], set()
-    dep_children = {c for children in STEP_DEPENDENCIES.values() for c in children}
-    for parent in STEP_DEPENDENCIES:
-        if parent in handled or parent not in remaining:
-            continue
-        if parent in dep_children:
-            if any(parent in STEP_DEPENDENCIES.get(p, ()) and p in remaining for p in STEP_DEPENDENCIES):
-                continue
-        branches.append(_build_branch(parent, remaining, handled, sig))
-    for s in [s for s in remaining if s not in handled]:
-        branches.append(sig(s))
-    return branches
-
-
-def _chunked_chord(lots, tail, fail_callback):
-    """Dispatch les branches par lots séquentiels : le lot N démarre quand le lot N-1 est terminé."""
-    if not lots:
-        return tail
-    batch = lots[0]
-    rest = lots[1:]
-    callback = _chunked_chord(rest, tail, fail_callback)
-    if len(batch) == 1:
-        return chain(batch[0], callback)
-    return chord(group(*batch), callback).on_error(fail_callback)
-
-
-def _schedule_for(scan_id, domain, step_ids, tail, priority=5):
+def _schedule_for(scan_id, domain, step_ids, priority=5):
     cp = _celery_priority(priority)
-    capacity = config.SCAN_WORKERS
-
-    def sig(step_id):
-        return run_step_task.si(scan_id, domain, step_id).set(priority=cp)
-
-    p1 = [s for s in step_ids if s in PHASE1_STEPS]
-    p2 = [s for s in step_ids if s not in PHASE1_STEPS]
-
-    if p2:
-        branches = _build_web_branches(p2, sig)
-        lots = [branches[i:i + capacity] for i in range(0, len(branches), capacity)]
-        p2_body = _chunked_chord(lots, tail.si(scan_id), fail_scan.s(scan_id))
-    else:
-        p2_body = tail.si(scan_id)
-
-    if p1:
-        return chord(
-            group(*(sig(s) for s in p1)),
-            p2_body,
-        ).on_error(fail_scan.s(scan_id))
-
-    return p2_body
+    waves = _plan_waves(step_ids, config.MAX_CONCURRENT_TASKS_PER_DOMAIN)
+    return run_wave.si(scan_id, domain, waves, cp)
 
 
 def _steps_for(domain, with_msf=True):
@@ -100,12 +63,18 @@ def _steps_for(domain, with_msf=True):
 
 
 def start_scan(domain, with_msf=True, excluded_steps=None, priority=5):
+    """Crée le scan et son job. Dispatche immédiatement si un slot domaine est libre
+    (config.MAX_CONCURRENT_DOMAINS), sinon le job reste 'pending' jusqu'à libération d'un slot
+    (cf. try_dispatch_pending, appelée depuis finalize_scan)."""
     all_steps = _steps_for(domain, with_msf)
     excluded = set(excluded_steps or []) & set(all_steps)
     scan_id = _db_scans.start_scan(domain, excluded=[(s, STEP_LABEL[s]) for s in excluded], priority=priority)
-    _db_scans.create_job(domain, scan_id)
+    job_id = _db_scans.create_job(domain, scan_id)
+    if _db_domain_slots.acquire_domain_slot(job_id) is None:
+        _db_scans.mark_job_pending(job_id)
+        return scan_id
     remaining = [step_id for step_id in all_steps if step_id not in excluded]
-    _schedule_for(scan_id, domain, remaining, finalize_scan, priority=priority).apply_async()
+    _schedule_for(scan_id, domain, remaining, priority=priority).apply_async()
     return scan_id
 
 
@@ -116,8 +85,21 @@ def resume_scan(scan_id):
     domain, done = result
     priority = _db_scans.get_scan_priority(scan_id)
     missing = [step_id for step_id in _steps_for(domain) if step_id not in done]
-    _schedule_for(scan_id, domain, missing, finalize_scan, priority=priority).apply_async()
+    _schedule_for(scan_id, domain, missing, priority=priority).apply_async()
     return True
+
+
+def try_dispatch_pending():
+    """Si un slot domaine vient de se libérer, dispatche le job 'pending' le plus ancien (FIFO).
+    Réutilise resume_scan() : un job pending n'a jamais eu d'étape exécutée, donc "étapes
+    manquantes" = toutes les étapes non exclues, ce que resume_scan() calcule déjà correctement."""
+    row = _db_scans.get_oldest_pending_job()
+    if row is None:
+        return
+    job_id, scan_id = row
+    if _db_domain_slots.acquire_domain_slot(job_id) is None:
+        return
+    resume_scan(scan_id)
 
 
 def rerun_step(scan_id, step_id):

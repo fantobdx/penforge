@@ -50,6 +50,36 @@ def resume(scan_id):
         sys.exit(1)
 
 
+@cli.command("report")
+@click.option("--scan-id", "scan_id", type=int, required=True, help="ID du scan à exporter.")
+@click.option("--output", "output_path", default=None, type=click.Path(),
+              help="Fichier Markdown de sortie (défaut : stdout).")
+def report(scan_id, output_path):
+    """Exporte le rapport Markdown d'un scan (mêmes données et même template Jinja
+    que la route web /scan/<id>/export.md — rendu en process, sans appel HTTP)."""
+    import os
+
+    import jinja2
+    import penforge.web as _web
+    from penforge.db.scans import PRIORITY_CHOICES, get_scan_report_data
+
+    data = get_scan_report_data(scan_id)
+    if data is None:
+        log_error(f"Scan {scan_id} introuvable.")
+        sys.exit(1)
+
+    templates_dir = os.path.join(os.path.dirname(_web.__file__), "templates")
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(templates_dir))
+    body = env.get_template("scan_export.md").render(priority_choices=PRIORITY_CHOICES, **data)
+
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        log_ok(f"Rapport écrit dans {output_path}.")
+    else:
+        click.echo(body)
+
+
 @cli.command("metasploit-auto")
 @click.argument("target")
 @click.option("--no-launch", is_flag=True, help="Lister les modules candidats sans les lancer.")

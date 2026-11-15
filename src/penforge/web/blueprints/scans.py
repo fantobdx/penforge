@@ -45,7 +45,7 @@ def index():
             SELECT j.id, j.domain, j.status, j.scan_id, s.current_step, s.priority
             FROM jobs j
             LEFT JOIN scans s ON s.id = j.scan_id
-            WHERE j.status IN ('queued', 'running')
+            WHERE j.status IN ('queued', 'running', 'pending')
             ORDER BY s.priority ASC, j.id ASC
             """
         )
@@ -118,13 +118,33 @@ def scan_detail(scan_id):
     resumable = scan["finished_at"] is None and not running
     from penforge.db import scans as _db_scans
     findings = _db_scans.get_findings(scan_id)
-    _SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
     findings_by_severity = {}
     for f in findings:
         findings_by_severity.setdefault(f["severity"], []).append(f)
-    findings_by_severity = {k: findings_by_severity[k] for k in _SEVERITY_ORDER if k in findings_by_severity}
+    findings_by_severity = {
+        k: findings_by_severity[k] for k in _db_scans._SEVERITY_ORDER if k in findings_by_severity
+    }
     return render_template("scan.html", scan=scan, steps=steps, running=running, resumable=resumable,
                            priority_choices=PRIORITY_CHOICES, findings_by_severity=findings_by_severity)
+
+
+@bp.route("/scan/<int:scan_id>/export")
+def scan_export(scan_id):
+    from penforge.db import scans as _db_scans
+    data = _db_scans.get_scan_report_data(scan_id)
+    if data is None:
+        abort(404)
+    return render_template("scan_export.html", priority_choices=PRIORITY_CHOICES, **data)
+
+
+@bp.route("/scan/<int:scan_id>/export.md")
+def scan_export_md(scan_id):
+    from penforge.db import scans as _db_scans
+    data = _db_scans.get_scan_report_data(scan_id)
+    if data is None:
+        abort(404)
+    body = render_template("scan_export.md", priority_choices=PRIORITY_CHOICES, **data)
+    return Response(body, mimetype="text/markdown")
 
 
 @bp.route("/scan/<int:scan_id>/priority", methods=["POST"])

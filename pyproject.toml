@@ -21,6 +21,7 @@ dependencies = [
     "pygit2",
     "maigret",
     "pysaucenao",
+    "websockets",
 ]
 
 [project.scripts]
