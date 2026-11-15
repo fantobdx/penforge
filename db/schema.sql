@@ -63,7 +63,7 @@ ALTER TABLE scan_steps ADD COLUMN IF NOT EXISTS task_id TEXT;
 
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_status_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_status_check
-    CHECK (status IN ('queued', 'running', 'done', 'failed', 'stopped'));
+    CHECK (status IN ('queued', 'running', 'done', 'failed', 'stopped', 'pending'));
 
 -- Pool de ports Tor partagé entre les workers Celery : une étape active = un port loué le
 -- temps de son exécution. Repeuplée au démarrage du worker (TRUNCATE puis insertion des
@@ -96,3 +96,13 @@ CREATE INDEX IF NOT EXISTS findings_scan_id_idx ON findings(scan_id);
 -- Priorité d'exécution du scan : 1 (Urgente) → 3 (Haute) → 5 (Normale) → 7 (Basse) → 9 (Arrière-plan).
 -- Convertie en priorité Celery à l'envoi de chaque tâche (10 - priority).
 ALTER TABLE scans ADD COLUMN IF NOT EXISTS priority SMALLINT NOT NULL DEFAULT 5;
+
+-- Limite le nombre de domaines scannés simultanément (config.MAX_CONCURRENT_DOMAINS), même principe
+-- que tor_instances : un job n'est dispatché à Celery que s'il réserve un slot libre ; sinon il reste
+-- 'pending' (cf. jobs_status_check) jusqu'à ce qu'un scan terminé en libère un (worker/scheduler.py).
+-- Repeuplée au démarrage du worker (TRUNCATE puis insertion), donc toujours cohérente avec
+-- MAX_CONCURRENT_DOMAINS actuel.
+CREATE TABLE IF NOT EXISTS domain_slots (
+    slot INT PRIMARY KEY,
+    locked_by_job_id INT REFERENCES jobs(id) ON DELETE SET NULL
+);

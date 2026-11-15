@@ -1,0 +1,7 @@
+.env
+certs/
+__pycache__/
+*.pyc
+pentest-reports/
+vuln-lab/vulhub/
+CLAUDE.md

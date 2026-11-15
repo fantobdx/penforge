@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Logs – {{ scan.domain }}{% endblock %}
+{% block content %}
+<h1>Logs : {{ scan.domain }}</h1>
+<p><a href="/scan/{{ scan.id }}">Retour au scan</a></p>
+
+<div id="step-bar" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;">
+  <button class="step-btn active" data-step="">Tous</button>
+</div>
+
+<div id="log"></div>
+
+<style>
+  .step-btn { cursor:pointer; }
+  .step-btn.active { background: var(--link, #4a9eff); color: #fff; border-color: var(--link, #4a9eff); }
+</style>
+<script>
+const SCAN_ID = {{ scan.id }};
+const logEl = document.getElementById('log');
+const bar   = document.getElementById('step-bar');
+
+let currentStep  = new URLSearchParams(location.search).get('step') || '';
+let source       = null;
+let knownSteps   = new Set(['']);
+let scanFinished = {{ 'true' if scan.finished_at else 'false' }};
+
+function setActive(step) {
+  bar.querySelectorAll('.step-btn').forEach(b => b.classList.toggle('active', b.dataset.step === step));
+}
+
+function connect(step) {
+  if (source) { source.close(); source = null; }
+  logEl.textContent = '';
+  currentStep = step;
+  setActive(step);
+  const url = `/scan/${SCAN_ID}/logs` + (step ? `?step=${encodeURIComponent(step)}` : '');
+  source = new EventSource(url);
+  source.onmessage = e => {
+    const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
+    logEl.textContent += JSON.parse(e.data) + '\n';
+    if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+  };
+  source.addEventListener('end', () => { source.close(); source = null; scanFinished = true; });
+}
+
+function addStepBtn(stepId) {
+  if (knownSteps.has(stepId)) return;
+  knownSteps.add(stepId);
+  const btn = document.createElement('button');
+  btn.className = 'step-btn' + (currentStep === stepId ? ' active' : '');
+  btn.dataset.step = stepId;
+  btn.textContent = stepId;
+  btn.onclick = () => connect(stepId);
+  bar.appendChild(btn);
+}
+
+bar.querySelector('[data-step=""]').onclick = () => connect('');
+
+async function refreshSteps() {
+  try {
+    const r = await fetch(`/scan/${SCAN_ID}/log_steps`);
+    if (r.ok) (await r.json()).steps.forEach(addStepBtn);
+  } catch (_) {}
+}
+
+setInterval(() => { if (!scanFinished) refreshSteps(); }, 4000);
+refreshSteps();
+connect(currentStep);
+</script>
+{% endblock %}

@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1
-FROM archlinux:latest
+
+# ============================================================================
+# Stage builder : toute la compilation/installation (paru/AUR, uv, git clones).
+# Son contenu (sauf le toolchain de build, purgé en fin de stage) est repris
+# tel quel dans le stage final — aucun outil utilisé par les steps n'est retiré,
+# seuls base-devel/go/paru (inutiles à l'exécution) disparaissent de l'image finale.
+# ============================================================================
+FROM archlinux:latest AS builder
 
 LABEL maintainer=Fantomas
 
@@ -36,8 +43,8 @@ RUN --mount=type=cache,target=/var/cache/pacman/pkg,sharing=locked \
       perl-image-exiftool \
       nss nspr alsa-lib at-spi2-core libxcomposite libxdamage \
       libxfixes libxrandr libdrm mesa pango cairo libxkbcommon \
-      dirb ffuf sslscan nuclei-bin katana-bin trufflehog-bin phoneinfoga-bin subfinder-bin \
-      wafw00f whatweb wpscan joomscan sherlock-git holehe-git maigret' && \
+      ffuf sslscan nuclei-bin katana-bin trufflehog-bin phoneinfoga-bin subfinder-bin \
+      wafw00f whatweb wpscan joomscan sherlock-git holehe-git maigret metasploit' && \
     rm -rf /home/aurbuild/.cache/paru && \
     rm -rf /var/lib/pacman/sync/
 
@@ -47,9 +54,6 @@ RUN git clone --depth 1 https://github.com/sullo/nikto /opt/nikto && \
     chmod +x /opt/nikto/program/nikto.pl && \
     ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto
 
-# Metasploit (dépôt extra Arch)
-RUN --mount=type=cache,target=/var/cache/pacman/pkg,sharing=locked \
-    pacman -Sy --noconfirm --needed metasploit
 
 RUN CGO_ENABLED=0 GOPATH=/tmp/go go install github.com/projectdiscovery/httpx/cmd/httpx@v1.6.10 && \
     cp /tmp/go/bin/httpx /usr/local/bin/ && \
@@ -76,7 +80,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN --mount=type=cache,target=/root/.cache/uv \
     git clone --depth 1 https://github.com/laramies/theHarvester.git /src/theHarvester && \
     uv pip install -p /venv /src/theHarvester && \
-    rm -rf /src/theHarvester/.git
+    rm -rf /src/theHarvester
 
 # metagoofil (script direct, pas de package installable)
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -113,12 +117,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     googlesearch-python playwright-stealth ddddocr chardet legacy-cgi
 
 # mcp
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUNfamilylust.com/opt/playwright/chromium_headless_shell-1223/chrome-headless-shell-linux64/chrome-headless-shell --mount=type=cache,target=/root/.cache/uv \
     uv pip install -p /venv "mcp<2"
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install -p /venv playwright
+    uv pip install -p /venv "playwright==1.65.2"
 
+RUN nuclei -update-templates && \
+    gitleaks update && \
+    katana update
 # Le binaire Go httpx écrase le script Python httpx présent dans /venv/bin
 RUN cp /usr/local/bin/httpx /venv/bin/httpx
 
@@ -130,15 +137,42 @@ RUN mkdir -p /src/penforge/src/penforge && \
     uv pip install --no-cache -p /venv -e /src/penforge
 COPY src/ /src/penforge/src/
 
-# nuclei templates
-RUN nuclei -ut -ud /opt/nuclei-templates
+# playwright chromium : pré-téléchargé hors build (uv run --with playwright python -m playwright install chromium,
+# PLAYWRIGHT_BROWSERS_PATH=./playwright-browsers), pour éviter le téléchargement à chaque build
+COPY playwright-browsers/ /opt/playwright/
 
-# playwright chromium
-RUN /venv/bin/playwright install chromium && \
-    rm -rf /root/.cache/
+# Purge du toolchain de compilation (base-devel, go, paru, l'utilisateur aurbuild) : rien de
+# tout ça n'est utilisé à l'exécution (les binaires nuclei/gitleaks/katana/etc. viennent de
+# paquets AUR déjà compilés, pas d'un build Go local dans ce Dockerfile). Seul l'état final
+# du stage builder est copié dans le stage final (via COPY --from=builder), donc ce qui est
+# supprimé ici n'alourdit jamais l'image livrée — mais le purger explicitement documente
+# qu'aucun step ne doit en dépendre à l'exécution, et le confirme au premier run cassé sinon.
+RUN --mount=type=cache,target=/var/cache/pacman/pkg,sharing=locked \
+    sed -i '/aurbuild ALL=(ALL) NOPASSWD: ALL/d' /etc/sudoers 2>/dev/null || true; \
+    userdel -r aurbuild 2>/dev/null || true; \
+    pacman -Rns --noconfirm base-devel go && \
+    rm -rf /var/cache/pacman/pkg/* /root/.cache /home/aurbuild
 
+# ============================================================================
+# Stage final : image livrée, sans le toolchain de build du stage builder.
+# ============================================================================
+FROM archlinux:latest AS final
 
-RUN { \
+LABEL maintainer=Fantomas
+
+ENV UV_LINK_MODE=copy
+ENV VIRTUAL_ENV=/venv
+ENV PATH="/venv/bin:$PATH"
+ENV PYTHONUNBUFFERED=1
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+COPY --from=builder /usr /usr
+COPY --from=builder /etc /etc
+COPY --from=builder /opt /opt
+COPY --from=builder /venv /venv
+COPY --from=builder /src /src
+
+RUN value{ \
       printf 'round_robin\nchain_len = 1\nproxy_dns\nremote_dns_subnet 224\ntcp_read_time_out 15000\ntcp_connect_time_out 8000\n[ProxyList]\n'; \
       for port in 9050 9051 9052; do echo "socks5 127.0.0.1 $port"; done; \
     } > /etc/proxychains.conf

@@ -15,14 +15,14 @@ def _strip_ansi(text):
 def _run_capture(argv, timeout):
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-        output = _strip_ansi(result.stdout)
-        if result.stderr.strip():
-            output += "\n--- stderr ---\n" + _strip_ansi(result.stderr)
-        return output
     except FileNotFoundError:
         return ""
     except subprocess.TimeoutExpired:
         return f"(timeout après {timeout}s)\n"
+    output = _strip_ansi(result.stdout)
+    if result.stderr.strip():
+        output += "\n--- stderr ---\n" + _strip_ansi(result.stderr)
+    return output
 
 
 def run_username(username, outdir):
@@ -33,7 +33,8 @@ def run_username(username, outdir):
 
     def _sherlock():
         sherlock_result["out"] = _run_capture(
-            ["sherlock", username, "--timeout", "15", "--print-found", "--no-color"], _TIMEOUT_SHERLOCK
+            ["sherlock", username, "--timeout", "15", "--print-found", "--no-color", "--nsfw"],
+            _TIMEOUT_SHERLOCK,
         )
 
     def _maigret():
@@ -58,7 +59,7 @@ def run_username(username, outdir):
     parts = []
     sherlock_out = sherlock_result.get("out", "")
     if sherlock_out:
-        parts += [sep, "Sherlock (rapide, 479 sites)", sep, sherlock_out]
+        parts += [sep, "Sherlock (rapide, sites NSFW inclus)", sep, sherlock_out]
     maigret_out = maigret_result.get("out", "")
     if maigret_out:
         parts += [sep, "Maigret (approfondi, 3100+ sites)", sep, maigret_out]

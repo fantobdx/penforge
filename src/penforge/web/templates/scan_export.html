@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Rapport — Scan {{ scan.domain }}{% endblock %}
+{% block content %}
+<style>
+  @media print {
+    nav, #theme-toggle, .no-print { display: none !important; }
+  }
+</style>
+<p class="no-print"><button type="button" onclick="window.print()">Imprimer / Enregistrer en PDF</button></p>
+
+<h1>Rapport de pentest — {{ scan.domain }}</h1>
+<p>
+  Démarré : {{ scan.started_at }} — Terminé : {{ scan.finished_at or "en cours" }}<br>
+  Priorité : {{ priority_choices[scan.priority] }}
+</p>
+
+<h2>Résumé exécutif</h2>
+<table>
+  <tbody>
+    <tr><td>Étapes réussies (OK)</td><td>{{ scan.ok_count if scan.ok_count is not none else "-" }}</td></tr>
+    <tr><td>Étapes en échec (FAIL)</td><td>{{ scan.fail_count if scan.fail_count is not none else "-" }}</td></tr>
+    <tr><td>Étapes sautées (SKIP)</td><td>{{ scan.skip_count if scan.skip_count is not none else "-" }}</td></tr>
+    <tr><td>Findings</td>
+      <td>
+        {% if findings_by_severity %}
+          {% for sev, items in findings_by_severity.items() %}<span class="sev sev-{{ sev }}">{{ items|length }} {{ sev }}</span> {% endfor %}
+        {% else %}Aucun{% endif %}
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+{% if findings_by_severity %}
+<h2>Findings</h2>
+{% for sev, items in findings_by_severity.items() %}
+<h3><span class="sev sev-{{ sev }}">{{ sev|capitalize }}</span> — {{ items|length }} finding{{ 's' if items|length != 1 }}</h3>
+<table>
+  <thead><tr><th>Titre</th><th>Étape</th><th>Détail</th><th>Recommandation</th></tr></thead>
+  <tbody>
+    {% for f in items %}
+    <tr>
+      <td>{{ f.title }}</td>
+      <td>{{ f.step_id }}</td>
+      <td>{{ f.detail or "-" }}</td>
+      <td>{{ f.recommendation or "-" }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endfor %}
+{% endif %}
+
+<h2>Étapes ({{ steps|length }})</h2>
+<table>
+  <thead><tr><th>Étape</th><th>Statut</th><th>Note</th></tr></thead>
+  <tbody>
+    {% for step in steps %}
+    <tr>
+      <td>{{ step.label }}</td>
+      <td><span class="status status-{{ step.status }}">{{ step.status }}</span></td>
+      <td>{{ step.note or "-" }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

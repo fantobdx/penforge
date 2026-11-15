@@ -10,6 +10,13 @@ def _recompute_current_step(cur, scan_id):
     cur.execute("UPDATE scans SET current_step = %s WHERE id = %s", (cur.fetchone()[0], scan_id))
 
 
+def step_task_recorded(task_id):
+    """True si une ligne d'étape existe déjà pour ce task_id (tâche redélivrée par Celery)."""
+    with _cursor() as cur:
+        cur.execute("SELECT 1 FROM scan_steps WHERE task_id = %s", (task_id,))
+        return cur.fetchone() is not None
+
+
 def mark_step_running(scan_id, step_id, label, task_id):
     """Insère la ligne RUNNING. Retourne l'id de la ligne, ou None si arrêt demandé."""
     with _cursor() as cur:

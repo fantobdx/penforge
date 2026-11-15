@@ -45,7 +45,25 @@ def append_logs(scan_id, lines, step_id=None):
 
 def create_job(domain, scan_id):
     with _cursor() as cur:
-        cur.execute("INSERT INTO jobs (domain, status, scan_id) VALUES (%s, 'queued', %s)", (domain, scan_id))
+        cur.execute(
+            "INSERT INTO jobs (domain, status, scan_id) VALUES (%s, 'queued', %s) RETURNING id",
+            (domain, scan_id),
+        )
+        return cur.fetchone()[0]
+
+
+def mark_job_pending(job_id):
+    """Marque un job comme en attente d'un slot domaine libre (config.MAX_CONCURRENT_DOMAINS)."""
+    with _cursor() as cur:
+        cur.execute("UPDATE jobs SET status = 'pending' WHERE id = %s", (job_id,))
+
+
+def get_oldest_pending_job():
+    """(job_id, scan_id) du plus ancien job 'pending', ou None s'il n'y en a aucun."""
+    with _cursor() as cur:
+        cur.execute("SELECT id, scan_id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1")
+        row = cur.fetchone()
+    return (row[0], row[1]) if row else None
 
 
 def stop_scan(scan_id):
@@ -161,6 +179,31 @@ def set_scan_priority(scan_id, priority):
     with _cursor() as cur:
         cur.execute("UPDATE scans SET priority = %s WHERE id = %s RETURNING id", (priority, scan_id))
         return cur.fetchone() is not None
+
+
+_SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
+
+
+def get_scan_report_data(scan_id):
+    """Scan + étapes + findings groupés par sévérité, pour les rapports (export web et CLI
+    `penforge report`, qui rendent le même template Jinja à partir de ces mêmes données).
+    Retourne None si le scan n'existe pas."""
+    with _cursor() as cur:
+        cur.execute("SELECT * FROM scans WHERE id = %s", (scan_id,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        scan = dict(zip([d[0] for d in cur.description], row))
+        cur.execute(
+            "SELECT step_id, label, status, note FROM scan_steps WHERE scan_id = %s ORDER BY recorded_at",
+            (scan_id,),
+        )
+        steps = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+    findings_by_severity = {}
+    for f in get_findings(scan_id):
+        findings_by_severity.setdefault(f["severity"], []).append(f)
+    findings_by_severity = {k: findings_by_severity[k] for k in _SEVERITY_ORDER if k in findings_by_severity}
+    return {"scan": scan, "steps": steps, "findings_by_severity": findings_by_severity}
 
 
 def insert_findings(scan_id, findings):

@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block title %}Scan {{ scan.domain }}{% endblock %}
+{% block content %}
+<h1>Scan {{ scan.domain }}</h1>
+<p>Démarré : {{ scan.started_at }} — Terminé : {{ scan.finished_at or "en cours" }}</p>
+<p>
+  Priorité : <span class="prio prio-{{ scan.priority }}">{{ priority_choices[scan.priority] }}</span>
+  <form method="post" action="/scan/{{ scan.id }}/priority" style="display: inline; margin-left: 0.5rem;">
+    <select name="priority" style="font-size:0.85em;">
+      {% for val, label in priority_choices.items() %}
+      <option value="{{ val }}"{% if scan.priority == val %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" style="font-size:0.85em; padding:0.2rem 0.6rem;">Changer</button>
+  </form>
+</p>
+<p>
+  <a href="/scan/{{ scan.id }}/live">Voir les logs{% if not scan.finished_at %} en direct{% endif %}</a>
+  · <a href="/scan/{{ scan.id }}/export">Rapport imprimable</a>
+  · <a href="/scan/{{ scan.id }}/export.md">Export Markdown</a>
+</p>
+
+<p>
+{% if running %}
+<form method="post" action="/scan/{{ scan.id }}/stop" onsubmit="return confirm('Arrêter ce scan (toutes les étapes en cours) ?');" style="display: inline;">
+  <button type="submit" class="danger">Arrêter</button>
+</form>
+{% elif resumable %}
+<form method="post" action="/scan/{{ scan.id }}/resume">
+  <button type="submit">Reprendre</button>
+</form>
+{% endif %}
+</p>
+
+{% if findings_by_severity %}
+<div style="margin: 1rem 0 1.5rem;">
+  <h2 style="margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+    Findings
+    {% for sev, items in findings_by_severity.items() %}
+    <span class="sev sev-{{ sev }}">{{ items|length }} {{ sev }}</span>
+    {% endfor %}
+  </h2>
+  {% for sev, items in findings_by_severity.items() %}
+  <div class="step-block open">
+    <div class="step-header" onclick="this.closest('.step-block').classList.toggle('open')">
+      <span class="step-chevron">▾</span>
+      <h2><span class="sev sev-{{ sev }}">{{ sev|capitalize }}</span> — {{ items|length }} finding{{ 's' if items|length != 1 }}</h2>
+    </div>
+    <div class="step-body">
+      {% for f in items %}
+      <div style="border-bottom: 1px solid var(--border); padding: 0.6rem 0; margin-bottom: 0.4rem;">
+        <strong>{{ f.title }}</strong>
+        <span class="status status-SKIP" style="font-size:0.75em; margin-left:0.5rem;">{{ f.step_id }}</span>
+        {% if f.detail %}<p style="margin: 0.3rem 0; font-size:0.9em; color:var(--text-muted);">{{ f.detail }}</p>{% endif %}
+        {% if f.recommendation %}<p class="note" style="margin: 0.2rem 0;"><em>Recommandation :</em> {{ f.recommendation }}</p>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div style="margin: 1rem 0 1.5rem;">
+  <h2 style="margin-bottom: 0.5rem;">Étapes ({{ steps|length }})</h2>
+  <table>
+    <thead><tr><th>Étape</th><th>Statut</th><th>Note</th></tr></thead>
+    <tbody>
+      {% for step in steps %}
+      <tr>
+        <td><a href="#step-{{ step.step_id }}">{{ step.label }}</a></td>
+        <td><span class="status status-{{ step.status }}">{{ step.status }}</span></td>
+        <td>{{ step.note or "-" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% for step in steps %}
+<div class="step-block" id="step-{{ step.step_id }}" data-step="{{ step.step_id }}" data-status="{{ step.status }}">
+  <div class="step-header" onclick="toggleStep('{{ scan.id }}', '{{ step.step_id }}', this)">
+    <span class="step-chevron">▾</span>
+    <h2>
+      {{ step.label }}
+      <span class="status status-{{ step.status }}">{{ step.status }}</span>
+    </h2>
+    <div class="step-actions" onclick="event.stopPropagation()">
+      <a href="/scan/{{ scan.id }}/live?step={{ step.step_id }}" style="font-size:0.8em;">logs</a>
+      {% if step.status == "RUNNING" %}
+      <form method="post" action="/scan/{{ scan.id }}/step/{{ step.step_id }}/skip"
+            onsubmit="return confirm('Sauter {{ step.label }} et continuer le scan ?');">
+        <button type="submit">Sauter</button>
+      </form>
+      {% endif %}
+      {% if not running and step.rerunnable %}
+      <form method="post" action="/scan/{{ scan.id }}/step/{{ step.step_id }}/rerun"
+            onsubmit="return confirm('Relancer {{ step.label }} ?');">
+        <button type="submit">Relancer</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+  <div class="step-body">
+    {% if step.note %}<p class="note">{{ step.note }}</p>{% endif %}
+    {% if step.report_content %}
+      <pre>{{ step.report_content }}</pre>
+    {% elif step.has_file %}
+      <p><a href="/scan/{{ scan.id }}/step/{{ step.step_id }}/file">Voir le rapport ({{ step.report_path }})</a></p>
+    {% else %}
+      <p>Pas de contenu enregistré{% if step.report_path %} ({{ step.report_path }}){% endif %}.</p>
+    {% endif %}
+  </div>
+</div>
+{% endfor %}
+
+<script>
+(function () {
+  const OPEN_BY_DEFAULT = ['RUNNING', 'FAIL'];
+  const scanId = '{{ scan.id }}';
+
+  function storageKey(stepId) {
+    return 'step_open_' + scanId + '_' + stepId;
+  }
+
+  document.querySelectorAll('.step-block').forEach(function (block) {
+    const stepId = block.dataset.step;
+    const status = block.dataset.status;
+    const stored = localStorage.getItem(storageKey(stepId));
+    const open = stored !== null ? stored === '1' : OPEN_BY_DEFAULT.includes(status);
+    if (open) block.classList.add('open');
+  });
+
+  window.toggleStep = function (scanId, stepId, header) {
+    const block = header.closest('.step-block');
+    const isOpen = block.classList.toggle('open');
+    try { localStorage.setItem('step_open_' + scanId + '_' + stepId, isOpen ? '1' : '0'); } catch(e) {}
+  };
+})();
+</script>
+{% endblock %}
