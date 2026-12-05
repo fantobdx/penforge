@@ -27,9 +27,16 @@ ARG VIGOLIUM_VERSION=0.5.8
 # Tout l'outillage en un seul RUN (cache pacman et uv partagés)
 # Bootstrap : paru-bin (makepkg interdit en root → user aurbuild permanent)
 # P1 : tous les packages via paru (dépôts officiels + AUR en un seul appel)
-# netexec (AUR, source, pas de paquet -bin) : compile Rust + Python, build plus long que les
+# netexec-git (AUR, source, pas de paquet -bin) : compile Rust + Python, build plus long que les
 # autres paquets AUR ci-dessous (déjà en -bin). crackmapexec (prédécesseur) n'est plus maintenu,
 # netexec (binaire `nxc`) est son successeur officiel.
+# -git plutôt que le paquet stable "netexec" : la release 1.5.1 (et son PKGBUILD AUR) déclare sa
+# dépendance certipy-ad comme un lien git vers son propre fork Pennyw0rth/Certipy, qui s'est depuis
+# renommé certipy-nxc dans ses propres métadonnées — pip rejette alors l'installation (nom
+# incohérent). Corrigé en amont sur la branche main de NetExec (commit 0602ef4, 14/10/2026 :
+# migration vers certipy-nxc publié sur PyPI), mais pas encore dans une release taguée au moment
+# de cet ajout : -git suit main et récupère donc le correctif. Contrepartie : moins reproductible
+# qu'un tag figé, à repasser sur "netexec" (stable) dès qu'une release taguée inclut ce correctif.
 # WhatWeb + gems + nikto + joomscan (opérations root → chemins fixes, non packagés)
 # httpx et vigolium : binaires officiels des releases (pas de compilation Go)
 # Environnement Python virtuel, pycurl, dépendances stables
@@ -64,7 +71,7 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
       ffuf sslscan nuclei-bin katana-bin trufflehog-bin phoneinfoga-bin subfinder-bin \
       wafw00f whatweb wpscan joomscan sherlock-git holehe-git maigret \
       nodejs npm \
-      netexec trivy' && \
+      netexec-git trivy' && \
     npm install -g @anthropic-ai/claude-code && \
     node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs" && \
     if [ "$WITH_METASPLOIT" = "1" ]; then \
