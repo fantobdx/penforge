@@ -5,13 +5,14 @@ Automated penetration testing framework based on BlackArch or Parrot OS Docker c
 ### Number Of Modules
    - Whois domain analyzer
    - Nuclei
+   - Vigolium (scan natif, stratégie lite, sans agent LLM)
+   - Vigolium (Caido) : scan de l'historique Caido du domaine. Import sur l'hôte avec `scripts/caido_vigolium_import.sh <domaine>` (bridge du plugin caido-vigolium, loopback 127.0.0.1:9009, binaire `vigolium` requis sur l'hôte), puis lecture du fichier `caido-vigolium/<domaine>.sqlite` par le worker
    - TheHarvester
    - Metagoofil
    - Dirb
    - Wafw00f
    - Nikto
    - XSSZypheron
-   - XSStrike
    - WhatWeb
    - Wapiti
    - WPscan
@@ -157,16 +158,53 @@ metasploit-auto, elle, se connecte **toujours en direct** (hors Tor), indépenda
 Metasploit s'appuie sur une base Postgres dédiée `msf` (créée automatiquement sur le service `db`,
 séparée de la base applicative `pentest`).
 
-Note de build : le paquet `metasploit` est volumineux (~2 Go, tire Ruby) ; `docker compose build
-pentest` est donc nettement plus long qu'avant.
+Note de build : le paquet `metasploit` est volumineux (~2 Go, tire Ruby). Pour construire le worker sans
+Metasploit (étape `metasploit` et outil `run_exploit` désactivés), mettre `WITH_METASPLOIT=0` dans `.env`.
+
+### Mode `net-scan` (sweep réseau CIDR/UDP, autonome)
+
+Scan réseau nmap sur une plage CIDR entière (découverte de ports ouverts, TCP et UDP en option),
+**hors pipeline normal** : contrairement à `penforge scan`, il ne déclenche aucun des outils web
+du pipeline standard, qui supposent tous un seul hôte résolu (une plage n'est pas « une cible qu'on
+pousse plus loin », c'est structurellement différent). Mode synchrone, comme `metasploit-auto`.
+
+```
+▶ docker compose exec pentest penforge net-scan 192.168.1.0/24
+▶ docker compose exec pentest penforge net-scan 192.168.1.0/24 --udp
+▶ docker compose exec pentest penforge net-scan 203.0.113.0/24 --confirm-public-range
+```
+
+`--udp` ajoute un sweep UDP (plus lent par port que le TCP, top ports réduit par défaut).
+`--confirm-public-range` est **requis** pour toute plage qui n'est pas locale/privée
+(`is_local_target`) : une simple confirmation explicite, **pas** une vérification de périmètre
+contractuel — cet outil ne connaît aucune notion de scope client, c'est à l'utilisateur de
+s'assurer que la plage scannée est autorisée (voir le disclaimer légal en fin de document). Taille
+de plage plafonnée par `NET_SCAN_MAX_HOSTS` (défaut 1024, soit un /22). Résultat enregistré dans
+`scan_steps` et visible sur `http://localhost:8080` comme n'importe quel scan, rapport
+`net-scan-report.txt`.
+
+Les services OOB (`wapiti-endpoint`, `cloudflared`), qui alimentent la confirmation SSRF des étapes
+`wapiti` et `ssrf`, sont **opt-in** via le profil Docker Compose `oob` — ils ne démarrent pas avec
+`docker compose up -d`. `cloudflared` ouvre un tunnel public (sous-domaine `trycloudflare.com`
+aléatoire, sans authentification) exposant `wapiti-endpoint` sur Internet tant qu'il tourne : ne le
+démarrer que pour la durée d'un engagement qui a besoin de ce test, et l'arrêter ensuite.
+
+```
+docker compose --profile oob up -d    # avant un engagement avec SSRF OOB
+docker compose --profile oob down     # une fois l'engagement terminé
+```
+
+Sans ce profil actif, les étapes `wapiti`/`ssrf` se dégradent proprement (SSRF sauté, scan non
+bloqué) : pas besoin de retirer quoi que ce soit de `docker-compose.yml`.
 
 ### MCP servers (Claude Code)
 
-Both are bound to `127.0.0.1` only and have no application-level authentication.
+Both are bound to `127.0.0.1` only. `pentest-mcp` also requires the `PENTEST_MCP_TOKEN` bearer token
+(`Authorization: Bearer <token>`), which the `web` container uses for the `/system` probes.
 
 | Service | Port | Purpose |
 |---|---|---|
-| `pentest-mcp` | 8766 | Read-only access to scans and their reports (`pentest_mcp.py`) |
+| `pentest-mcp` | 8766 | Scans, reports, scan control and worker probes (`src/penforge/mcp/server.py`, runs in the `pentest` container) |
 | `blackarch-mcp` | 8765 | BlackArch tool inventory; every run is approval-gated (L0ced/blackarch-mcp) |
 
 `blackarch-mcp` joins the lab network when started with `-f docker-compose.yml -f docker-compose.lab.yml`,
