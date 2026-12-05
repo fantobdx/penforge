@@ -2,7 +2,7 @@ import sys
 
 import click
 
-from penforge.pentest.runner import log_error, log_ok, log_info, banner, parse_domains
+from penforge.pentest.runner import log_error, log_ok, log_info, banner, parse_targets
 
 
 @click.group()
@@ -11,9 +11,9 @@ def cli():
 
 
 @cli.command()
-@click.option("-d", "--domain", default=None, help="Démarre un scan sur ce domaine.")
+@click.option("-d", "--domain", default=None, help="Démarre un scan sur ce domaine ou cette URL (ex. https://host/app/1/).")
 @click.option("-f", "--file", "file_path", default=None, type=click.Path(exists=True),
-              help="Démarre un scan par domaine de ce fichier (un par ligne).")
+              help="Démarre un scan par cible de ce fichier (domaine ou URL, une par ligne).")
 @click.option("--no-msf", is_flag=True, help="Ne pas ajouter l'étape Metasploit en fin de scan.")
 @click.option("--exclude", "excluded_steps", multiple=True, help="Étapes à exclure (répétable).")
 def scan(domain, file_path, no_msf, excluded_steps):
@@ -25,14 +25,14 @@ def scan(domain, file_path, no_msf, excluded_steps):
     else:
         with open(file_path, encoding="utf-8") as fh:
             text = fh.read()
-    domains, invalid = parse_domains(text)
+    targets, invalid = parse_targets(text)
     if invalid:
-        log_error(f"domaines invalides ignorés : {', '.join(invalid)}")
-    if not domains:
-        log_error("aucun domaine valide à ajouter.")
+        log_error(f"cibles invalides ignorées : {', '.join(invalid)}")
+    if not targets:
+        log_error("aucune cible valide à ajouter.")
         sys.exit(1)
     from penforge.worker.scheduler import start_scan
-    scan_ids = [start_scan(d, with_msf=not no_msf, excluded_steps=list(excluded_steps)) for d in domains]
+    scan_ids = [start_scan(t, with_msf=not no_msf, excluded_steps=list(excluded_steps)) for t in targets]
     log_ok(f"{len(scan_ids)} scan(s) démarré(s) (scans {', '.join(map(str, scan_ids))}).")
     log_info("Exécutés par le worker Celery.")
     sys.exit(1 if invalid else 0)
@@ -80,6 +80,21 @@ def report(scan_id, output_path):
         click.echo(body)
 
 
+@cli.command("ai-report")
+@click.option("--scan-id", "scan_id", type=int, required=True, help="ID du scan clos dont le rapport IA est régénéré.")
+def ai_report(scan_id):
+    """Régénère le rapport de synthèse IA d'un scan clos (appel à Claude via le CLI, comme en fin de scan)."""
+    from penforge import config
+    from penforge.db.scans import get_scan_report_data
+    from penforge.pentest.steps.ai_report import generate_ai_report
+
+    if get_scan_report_data(scan_id) is None:
+        log_error(f"Scan {scan_id} introuvable.")
+        sys.exit(1)
+    generate_ai_report(scan_id)
+    log_ok(f"Rapport IA du scan {scan_id} généré dans {config.SCANS_ROOT}/{scan_id}/.")
+
+
 @cli.command("metasploit-auto")
 @click.argument("target")
 @click.option("--no-launch", is_flag=True, help="Lister les modules candidats sans les lancer.")
@@ -96,3 +111,22 @@ def metasploit_auto(target, no_launch, min_rank, ports):
     signal.signal(signal.SIGTERM, _handler)
 
     sys.exit(run_metasploit_auto(target, launch=not no_launch, min_rank=min_rank, ports=ports))
+
+
+@cli.command("net-scan")
+@click.argument("cidr")
+@click.option("--udp", is_flag=True, help="Ajoute un sweep UDP (plus lent) en plus du TCP.")
+@click.option("--confirm-public-range", "confirm_public", is_flag=True,
+              help="Confirme l'autorisation de scanner cette plage (requis si elle n'est pas locale/privée).")
+def net_scan(cidr, udp, confirm_public):
+    """Scan réseau CIDR/UDP autonome (nmap), hors pipeline normal. Ne vérifie aucun périmètre
+    contractuel : --confirm-public-range n'est qu'une confirmation explicite de l'utilisateur."""
+    import signal
+    from penforge.pentest.steps.net_scan import run_net_scan
+
+    def _handler(sig, frame):
+        sys.exit(0)
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
+
+    sys.exit(run_net_scan(cidr, udp=udp, confirm_public=confirm_public))

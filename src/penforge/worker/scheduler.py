@@ -1,21 +1,64 @@
+from urllib.parse import urlsplit
+
 from celery import chain
 
 from penforge import config
 from penforge.pentest.steps import STEPS, STEP_LABEL
 from penforge.db import scans as _db_scans
 from penforge.db import domain_slots as _db_domain_slots
-from penforge.worker.tasks import run_step_task, recompute_counts, run_wave
+from penforge.worker.tasks import run_step_task, recompute_counts, run_wave, _step_timeout_kwargs
 
 # Phase 1 : reconnaissance passive/réseau, doit se terminer avant les outils web
 PHASE1_STEPS = frozenset({"subfinder", "nmap", "whois", "theharvester"})
 
 STEP_DEPENDENCIES = {
-    "whatweb": ("sploitctl_lookup", "metasploit"),
-    "katana": ("ffuf", "trufflehog_web", "sqlmap"),
+    # wpscan/joomscan/droopescan_* attendent whatweb : pentest.chaining.pending_skips() ne peut
+    # sauter les scanners CMS concurrents (cf. worker.tasks.run_wave) qu'une fois le profil de
+    # cible (pentest.targeting) rempli par le step qui vient de terminer.
+    "whatweb": ("sploitctl_lookup", "metasploit", "wpscan", "joomscan",
+                "droopescan_drupal", "droopescan_silverstripe", "droopescan_moodle", "ai_triage"),
+    "katana": ("ffuf", "trufflehog_web", "sqlmap", "open_redirect", "idor", "ssrf",
+               "domain_osint", "api_spec_scan", "webvulnscan"),
+    # domain_osint fusionne les URLs Wayback à paramètre dans crawl-urls.txt (cf.
+    # steps/domain_osint.py::_merge_wayback_into_crawl) : il doit tourner après katana (qui écrit
+    # ce fichier via -o, l'écraserait sinon) et avant les étapes qui le lisent, pour qu'elles
+    # voient aussi ces URLs au lieu de rester SKIP faute de paramètre dans le seul crawl actif.
+    # api_spec_scan doit aussi attendre domain_osint (pas seulement katana) : les deux font un
+    # append sur le même crawl-urls.txt (cf. steps/api_spec_scan.py::_merge_into_crawl) et seraient
+    # sinon planifiés dans la même vague, avec un risque d'écriture concurrente sur ce fichier.
+    "domain_osint": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan", "api_spec_scan"),
+    "api_spec_scan": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan"),
     "wpscan": ("wp_bruteforce",),
     "wp_bruteforce": ("credential_spray",),
-    "httpx": ("dirsearch", "nikto", "nuclei", "dirb"),
+    "httpx": ("dirsearch", "nikto", "nuclei", "dirb", "vigolium", "ai_triage"),
+    # wpscan lit ces 3 rapports pour repérer des sous-domaines WordPress supplémentaires à scanner
+    # (cf. steps/wpscan.py::_extra_wp_targets) : il doit donc attendre qu'ils soient écrits.
+    "dirb": ("auth_bypass", "wpscan"),
+    "nikto": ("wpscan",),
+    "dirsearch": ("wpscan",),
+    "ffuf": ("auth_bypass",),
+    # ai_triage n'a de sens que s'il tourne AVANT les étapes qu'il peut sauter : sinon il devient
+    # un simple pair de whatweb/httpx et _plan_waves (capacité limitée, ordre de STEPS) le relègue
+    # en fin de scan quand il n'y a plus rien à trier (cf. scan 7 : une seule étape restante lors
+    # de son exécution). Ces étapes attendent donc explicitement ai_triage, pas seulement
+    # whatweb/httpx, pour que pentest.chaining.pending_skips() ait un vrai menu à filtrer avant
+    # qu'elles ne partent.
+    "ai_triage": ("sploitctl_lookup", "metasploit", "wpscan", "joomscan",
+                  "droopescan_drupal", "droopescan_silverstripe", "droopescan_moodle",
+                  "dirsearch", "nikto", "nuclei", "dirb", "vigolium"),
+    "ai_deep_read": ("ai_active_verify",),
 }
+
+# Étapes qui décrivent le domaine ou l'hôte entier (OSINT, ports, bruteforce d'hôte). Pour une URL
+# avec chemin, l'hôte est souvent mutualisé (ex. PaaS) : ces étapes toucheraient d'autres applications
+# et d'autres clients de l'hébergeur, elles sont donc exclues d'office.
+SHARED_HOST_SKIP_STEPS = frozenset({
+    "whois", "theharvester", "subfinder", "domain_osint", "metagoofil",
+    "nmap", "metasploit", "credential_spray", "wp_bruteforce", "smb_enum", "container_scan",
+})
+
+# Étapes de creusement IA : relisent les rapports de toutes les autres étapes (cf. _plan_waves).
+AI_DEEP_STEPS = frozenset({"ai_deep_read", "ai_active_verify"})
 
 
 def _celery_priority(db_priority):
@@ -36,6 +79,8 @@ def _plan_waves(step_ids, capacity):
     for s in step_ids:
         if s not in PHASE1_STEPS:
             parents[s].update(p for p in step_ids if p in PHASE1_STEPS)
+        if s in AI_DEEP_STEPS:
+            parents[s].update(p for p in step_ids if p not in AI_DEEP_STEPS)
 
     remaining, done, waves = list(step_ids), set(), []
     while remaining:
@@ -62,13 +107,26 @@ def _steps_for(domain, with_msf=True):
     return steps
 
 
-def start_scan(domain, with_msf=True, excluded_steps=None, priority=5):
-    """Crée le scan et son job. Dispatche immédiatement si un slot domaine est libre
-    (config.MAX_CONCURRENT_DOMAINS), sinon le job reste 'pending' jusqu'à libération d'un slot
-    (cf. try_dispatch_pending, appelée depuis finalize_scan)."""
+def split_target(target):
+    """Retourne (domaine, URL de la cible ou None). Une URL sans chemin équivaut à son domaine."""
+    if "://" not in target:
+        return target, None
+    parts = urlsplit(target)
+    return parts.hostname, (target if parts.path else None)
+
+
+def start_scan(target, with_msf=True, excluded_steps=None, priority=5):
+    """Crée le scan et son job. target : domaine nu ou URL normalisée (cf. runner.parse_targets).
+    Dispatche immédiatement si un slot domaine est libre (config.MAX_CONCURRENT_DOMAINS), sinon le job
+    reste 'pending' jusqu'à libération d'un slot (cf. try_dispatch_pending, appelée depuis finalize_scan)."""
+    domain, target_url = split_target(target)
     all_steps = _steps_for(domain, with_msf)
-    excluded = set(excluded_steps or []) & set(all_steps)
-    scan_id = _db_scans.start_scan(domain, excluded=[(s, STEP_LABEL[s]) for s in excluded], priority=priority)
+    excluded_ids = set(excluded_steps or [])
+    if target_url:
+        excluded_ids |= SHARED_HOST_SKIP_STEPS
+    excluded = excluded_ids & set(all_steps)
+    scan_id = _db_scans.start_scan(domain, target_url=target_url,
+                                   excluded=[(s, STEP_LABEL[s]) for s in excluded], priority=priority)
     job_id = _db_scans.create_job(domain, scan_id)
     if _db_domain_slots.acquire_domain_slot(job_id) is None:
         _db_scans.mark_job_pending(job_id)
@@ -109,7 +167,7 @@ def rerun_step(scan_id, step_id):
     priority = _db_scans.get_scan_priority(scan_id)
     cp = _celery_priority(priority)
     chain(
-        run_step_task.si(scan_id, domain, step_id).set(priority=cp),
+        run_step_task.si(scan_id, domain, step_id).set(priority=cp, **_step_timeout_kwargs(step_id)),
         recompute_counts.si(scan_id),
     ).apply_async()
     return True
