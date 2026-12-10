@@ -24,6 +24,16 @@
 <h2>Volume reports</h2>
 <div class="disk-outer"><div class="disk-inner" id="disk-bar"></div></div>
 <p class="disk-label"><span id="disk-used">-</span> Go utilisés / <span id="disk-total">-</span> Go total (<span id="disk-pct">-</span> %)</p>
+
+<h2>Tunnel OOB (cloudflared)</h2>
+<p>Endpoint de callback utilisé par les étapes <code>wapiti</code> et <code>ssrf</code>. Relevé toutes les 5 s.</p>
+<p>
+  <span class="status" id="cf-status">-</span>
+  — connexions actives : <span id="cf-connections">-</span>
+  — sessions TCP : <span id="cf-sessions">-</span>
+  — erreurs proxy : <span id="cf-errors">-</span>
+</p>
+
 <h2>Processus — conteneurs</h2>
 <div class="conn-bar">
   <input type="search" id="proc-filter" placeholder="Filtrer conteneur, processus, user…">
@@ -178,6 +188,36 @@
 
   tick();
   setInterval(tick, POLL_MS);
+
+  // --- Tunnel OOB (cloudflared) ---------------------------------------------
+  const CF_URL = "/system/cloudflared";
+
+  async function tickCloudflared() {
+    try {
+      const r = await fetch(CF_URL, { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const s = await r.json();
+      const status = document.getElementById("cf-status");
+      if (s.up) {
+        status.textContent = "UP";
+        status.className = "status status-OK";
+        document.getElementById("cf-connections").textContent = s.ready_connections ?? "-";
+        document.getElementById("cf-sessions").textContent = s.counters?.cloudflared_tcp_active_sessions ?? "-";
+        document.getElementById("cf-errors").textContent =
+          (s.counters?.cloudflared_proxy_connect_streams_errors ?? 0)
+          + (s.counters?.cloudflared_config_local_config_pushes_errors ?? 0);
+      } else {
+        status.textContent = "DOWN";
+        status.className = "status status-FAIL";
+        document.getElementById("cf-connections").textContent = "-";
+        document.getElementById("cf-sessions").textContent = "-";
+        document.getElementById("cf-errors").textContent = "-";
+      }
+    } catch (_) {}
+  }
+
+  tickCloudflared();
+  setInterval(tickCloudflared, 5000);
 
   // --- Processus par conteneur ---------------------------------------------
   const PROC_URL = "/system/processes";

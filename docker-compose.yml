@@ -5,6 +5,15 @@
 #  + lab vulnérable (Traefik + Juice Shop / DVWA / VAmPI / WebGoat / Mutillidae) :
 #    docker compose --profile lab up -d
 #    ou : cd vuln-lab && ./lab.sh up
+#
+#  + infra OOB (wapiti-endpoint + cloudflared, pour les confirmations SSRF des steps wapiti/ssrf) :
+#    Démarrage à la volée automatique : les steps ssrf/wapiti demandent au service web (qui a le
+#    socket Docker) de créer ces deux conteneurs quand ils en ont besoin (cf. web/oob_manager.py).
+#    Démarrage manuel toujours possible : docker compose --profile oob up -d
+#    cloudflared expose wapiti-endpoint sur Internet via un tunnel public tant qu'il tourne ; pour le
+#    stopper en fin d'engagement : docker compose --profile oob down (ou docker stop cloudflared
+#    wapiti-endpoint). Si le démarrage auto échoue, les steps wapiti/ssrf se dégradent proprement
+#    (SSRF sauté), sans faire échouer le scan.
 # ============================================================================
 
 networks:
@@ -20,7 +29,7 @@ services:
   # ── Infrastructure ────────────────────────────────────────────────────────
 
   db:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_DB: ${PGDATABASE:-pentest}
       POSTGRES_USER: ${PGUSER:-pentest}
@@ -31,14 +40,14 @@ services:
     ports:
       - "5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-pentest} -d ${PGDATABASE:-pentest}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${PGUSER:-pentest} -d ${PGDATABASE:-pentest}"]
       interval: 5s
       timeout: 5s
       retries: 10
     restart: unless-stopped
 
   db-init:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     command: >
       sh -c "psql -h db -U $${PGUSER:-pentest} -d $${PGDATABASE:-pentest} -f /schema.sql -v ON_ERROR_STOP=0 -q"
     environment:
@@ -71,6 +80,7 @@ services:
       context: .
       dockerfile: docker/worker/Dockerfile
       args:
+        WITH_METASPLOIT: ${WITH_METASPLOIT:-1}
         PENTEST_UID: ${PENTEST_UID:-1000}
         PENTEST_GID: ${PENTEST_GID:-1000}
     restart: unless-stopped
@@ -87,44 +97,96 @@ services:
       PGPASSWORD: ${PGPASSWORD:?definir PGPASSWORD dans le fichier .env}
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?definir REDIS_PASSWORD dans le fichier .env}@redis:6379/0
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?definir REDIS_PASSWORD dans le fichier .env}@redis:6379/1
-      WAPITI_ENDPOINT_IP: "172.20.0.5"
+      # Infra OOB (wapiti-endpoint + cloudflared, profil "oob", cf. plus bas) : IP fixe du
+      # service sur le réseau lab, pas besoin de la définir dans .env. Cette variable reste
+      # toujours définie côté worker même si le profil "oob" n'est pas démarré : wapiti.py/ssrf.py
+      # détectent l'absence réelle de l'infra via la résolution DNS/jointure de cloudflared, pas
+      # via cette seule variable.
+      WAPITI_ENDPOINT_IP: ${WAPITI_ENDPOINT_IP:-172.20.0.5}
       FFUF_RATE: ${FFUF_RATE:-20}
       FFUF_THREADS: ${FFUF_THREADS:-10}
       TOR_BASE_PORT: ${TOR_BASE_PORT:-9050}
       WPSCAN_API_TOKEN: ${WPSCAN_API_TOKEN:-}
-      # Caido (proxy d'interception, optionnel) — cf. CAIDO_ENABLED dans config.py
+      # Metasploit via Tor (optionnel, défaut false) : cf. commentaire dans env.exemple.
+      METASPLOIT_USE_TOR: ${METASPLOIT_USE_TOR:-}
+      # Caido (envoi des findings, optionnel) — cf. CAIDO_ENABLED dans config.py
       CAIDO_ENABLED: ${CAIDO_ENABLED:-}
-      CAIDO_PROXY_URL: ${CAIDO_PROXY_URL:-}
       CAIDO_GRAPHQL_URL: ${CAIDO_GRAPHQL_URL:-}
       CAIDO_PAT: ${CAIDO_PAT:-}
+      CAIDO_PROXY_URL: ${CAIDO_PROXY_URL:-}
+      # vigolium server (optionnel, tourne sur l'hôte comme Caido) — cf. config.py.
+      # Défaut explicite ici (pas juste ${VAR:-}) : une valeur vide écraserait le défaut
+      # Python de config.py au lieu de le laisser s'appliquer.
+      VIGOLIUM_SERVER_URL: ${VIGOLIUM_SERVER_URL:-http://host.docker.internal:9002}
+      VIGOLIUM_API_KEY: ${VIGOLIUM_API_KEY:-}
+      LEAKCHECK_API_KEY: ${LEAKCHECK_API_KEY:-}
+      PENTEST_MCP_TOKEN: ${PENTEST_MCP_TOKEN:?definir PENTEST_MCP_TOKEN dans le fichier .env}
+      # ai_triage (optionnel) : triage piloté par le CLI `claude` en mode non interactif, sous
+      # l'abonnement Claude Code de l'opérateur (pas l'API facturée au token). Jeton longue durée
+      # généré sur l'hôte avec `claude setup-token`. Sans jeton, le binaire `claude` reste présent
+      # mais non authentifié : l'étape échoue (FAIL), sans bloquer le reste du scan.
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # webvulnscan (module OSINT mod_breach de scripts/scanvulns.py) : clés optionnelles,
+      # requêtes correspondantes simplement sautées si absentes.
+      HIBP_API_KEY: ${HIBP_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      DEHASHED_EMAIL: ${DEHASHED_EMAIL:-}
+      DEHASHED_API_KEY: ${DEHASHED_API_KEY:-}
+      GOOGLE_CSE_API_KEY: ${GOOGLE_CSE_API_KEY:-}
+      GOOGLE_CSE_CX: ${GOOGLE_CSE_CX:-}
+      BING_API_KEY: ${BING_API_KEY:-}
+      INTELX_API_KEY: ${INTELX_API_KEY:-}
+      HUNTER_API_KEY: ${HUNTER_API_KEY:-}
+      SHODAN_API_KEY: ${SHODAN_API_KEY:-}
+      RAPIDAPI_KEY: ${RAPIDAPI_KEY:-}
+      WEBVULNSCAN_THREADS: ${WEBVULNSCAN_THREADS:-30}
+      WEBVULNSCAN_RATE: ${WEBVULNSCAN_RATE:-0}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8766), 3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
     deploy:
       resources:
         limits:
           cpus: "6"
-          memory: 3g
+          memory: 5g
     depends_on:
       db:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     ports:
       - "127.0.0.1:8766:8766"
-      # (l'instance Tor dédiée à Caido, index 0 du pool, est jointe directement via
-      # l'IP du conteneur sur le bridge Docker — pas de port publié, docker-proxy
-      # casse la négociation SOCKS5 sur un port publié 127.0.0.1:port:port)
+    extra_hosts:
+      # Résout host.docker.internal sur Linux (pas automatique comme sur Docker Desktop) :
+      # requis pour atteindre Caido et vigolium server, qui tournent sur l'hôte.
+      - "host.docker.internal:host-gateway"
     volumes:
       - pentest-reports:/reports
       - osint-uploads:/osint
       - seclists-data:/usr/share/seclists
-      # Décommenter et exporter le CA de Caido (compte -> CA Certificate -> Download) pour activer CAIDO_ENABLED :
-      - ./certs/caido-ca.crt:/certs/caido-ca.crt:ro
+      - ./caido-vigolium:/caido-vigolium:ro
+      - ./config:/config:ro
+      - ./config/theharvester/api-keys.yaml:/etc/theHarvester/api-keys.yaml:ro
     networks: [default, lab]
     tty: true
 
+  # ── Infra OOB (profile : oob) ─────────────────────────────────────────────
+  # Endpoint OOB (SSRF/XXE) utilisé par les steps wapiti et ssrf (cf. wapiti-endpoint/README
+  # implicite dans ssrf_store.php). Opt-in via le profil "oob" (cf. en-tête du fichier) : à
+  # démarrer pour la durée d'un engagement qui en a besoin, puis arrêter ensuite — cloudflared
+  # ouvre un tunnel public (sous-domaine trycloudflare.com aléatoire, sans authentification) vers
+  # ce service pour que la cible scannée puisse le rappeler depuis Internet, et reste joignable
+  # tant que ces deux conteneurs tournent.
   wapiti-endpoint:
     build:
       context: ./wapiti-endpoint
     restart: unless-stopped
+    profiles: [oob]
     networks:
       default: {}
       lab:
@@ -133,6 +195,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
+    profiles: [oob]
     command: tunnel --url http://wapiti-endpoint:80 --metrics 0.0.0.0:2000
     depends_on:
       - wapiti-endpoint
@@ -145,11 +208,14 @@ services:
       args:
         PENTEST_UID: ${PENTEST_UID:-1000}
         PENTEST_GID: ${PENTEST_GID:-1000}
-        DOCKER_GID: ${DOCKER_GID:-999}
     restart: unless-stopped
+    # Acces au socket Docker de l'hote : GID numerique du groupe docker (DOCKER_GID)
+    group_add:
+      - "${DOCKER_GID:-999}"
     environment:
       WEB_USER: ${WEB_USER:-admin}
       WEB_PASSWORD: ${WEB_PASSWORD:?definir WEB_PASSWORD dans le fichier .env}
+      PENTEST_MCP_TOKEN: ${PENTEST_MCP_TOKEN:?definir PENTEST_MCP_TOKEN dans le fichier .env}
       TZ: Europe/Paris
       PGTZ: Europe/Paris
       PGHOST: db
@@ -162,15 +228,28 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
     volumes:
       - pentest-reports:/reports:ro
       - osint-uploads:/osint
       - ./certs:/certs:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Socket Docker en lecture-ecriture : requis pour le demarrage a la volee de l'infra OOB
+      # (oob_manager cree wapiti-endpoint + cloudflared a la demande des steps ssrf/wapiti).
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Contexte de build de wapiti-endpoint : l'image est construite via son Dockerfile au premier
+      # demarrage auto de l'infra OOB.
+      - ./wapiti-endpoint:/app/wapiti-endpoint:ro
       - /sys/fs/cgroup:/host/cgroup:ro
 
   # ── Lab vulnérable (profile : lab) ────────────────────────────────────────

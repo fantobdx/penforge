@@ -3,17 +3,12 @@
 # Fix ownership des volumes montés (tourne en root)
 chown -R pentest:pentest /reports /osint 2>/dev/null || true
 
-# CA de Caido (proxy d'interception) : montée sur /certs/caido-ca.crt si CAIDO_ENABLED
-if [ -f /certs/caido-ca.crt ]; then
-    cp /certs/caido-ca.crt /etc/ca-certificates/trust-source/anchors/caido-ca.crt
-    trust extract-compat
-fi
-
 # Créer le home de pentest (useradd -M ne le crée pas) pour que les outils
 # (wpscan, nuclei, subfinder…) puissent écrire leur cache/config
 mkdir -p /home/pentest/.cache /home/pentest/.config /home/pentest/.msf4
 chown -R pentest:pentest /home/pentest
 
+if command -v msfconsole >/dev/null 2>&1; then
 # Créer la DB msf si elle n'existe pas
 python3 -c "
 import psycopg2, os
@@ -49,6 +44,7 @@ chown pentest:pentest /home/pentest/.msf4/database.yml
 # Copie pour root (msfconsole lancé via docker exec)
 mkdir -p /root/.msf4
 cp /home/pentest/.msf4/database.yml /root/.msf4/database.yml
+fi
 
 # SecLists : clone en arrière-plan au premier démarrage (ne bloque pas le worker).
 # Le volume seclists-data est initialisé depuis l'image (paquet apt, sans .git) et un

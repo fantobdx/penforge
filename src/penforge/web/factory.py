@@ -9,6 +9,7 @@ from penforge.web.auth import require_auth
 from penforge.web.blueprints.scans import bp as scans_bp
 from penforge.web.blueprints.system import bp as system_bp, start_background_threads
 from penforge.web.blueprints.osint import bp as osint_bp
+from penforge.web.oob_manager import start_oob_manager
 
 
 def create_app():
@@ -42,5 +43,6 @@ def create_app():
     app.register_blueprint(osint_bp)
 
     start_background_threads()
+    start_oob_manager()
 
     return app

@@ -1,214 +1,272 @@
-# penforge
+# PenForge
 
-Automated penetration testing framework based on BlackArch or Parrot OS Docker containers. Orchestrates 20+ security tools in a single scan, stores results in Postgres and exposes them via a web viewer.
+Orchestrateur de pentest automatisé. Il enchaîne une soixantaine d'étapes (une étape = un outil ou un
+contrôle) sur une même cible, stocke chaque résultat dans PostgreSQL et l'affiche dans une interface web.
 
-### Number Of Modules
-   - Whois domain analyzer
-   - Nuclei
-   - TheHarvester
-   - Metagoofil
-   - Dirb
-   - Wafw00f
-   - Nikto
-   - XSSZypheron
-   - XSStrike
-   - WhatWeb
-   - Wapiti
-   - WPscan
-   - Joomscan
-   - Droopescan ( CMS Vulnerability Scanner WordPress, Joomla, Silverstripe, Drupal, And Moodle)
-   - SSLScan
-   - SSLyze
-   - A2SV
-   - WFuzz
-   - Metasploit (mode `metasploit-auto` : db_nmap + matching ciblé par techno/version, pour un lab local)
+Le conteneur `pentest` est construit sur **Arch Linux** (dépôts officiels et AUR, outils de BlackArch
+inclus). L'ancienne image Parrot OS n'est plus utilisée.
 
-### Features
+## Prérequis
 
-   - Intel gathering & OSINT
-   - Vulnerability analysis
-   - Security auditing
-   - System enumeration
-   - Fuzzing
-   - CMS auditing (WordPress, Joomla, Drupal, Silverstripe, Moodle)
-   - SSL/TLS security auditing
-   - WAF detection
-   - Postgres storage + web viewer for scan history
-   - Optional Metasploit auto-matching (lab use)
-   - MCP servers for Claude Code integration
-
-## How to run it
-
-Create a docker volume to store your automated pentest reports
-
-```
-
-▶ docker volume create pentest-reports
-
-```
-
-### Build and run locally
-
-```
-
-
-▶ git clone https://github.com/fantobdx/penforge.git && cd penforge &&
-  docker build -t=localhost/pentest . &&
-  docker run -d --name pentest -d -v pentest-reports:/src -it localhost/pentest
-
-
-```
-
-### Build it on Arch Linux (BlackArch) instead of Parrot
-
-An equivalent `Dockerfile.archlinux` is provided, based on `blackarchlinux/blackarch`
-(Arch Linux with the BlackArch pentest-tools repository already enabled) instead of
-`parrotsec/core`. Same tools, same `pentest.py`, just `pacman` instead of `apt`.
-
-```
-
-▶ git clone https://github.com/fantobdx/penforge.git && cd penforge &&
-  docker build -t=localhost/pentest -f Dockerfile.archlinux . &&
-  docker run -d --name pentest -d -v pentest-reports:/src -it localhost/pentest
-
-```
-
-### Store results in Postgres and browse them from a web page
-
-`docker-compose.yml` starts 3 services together: `db` (Postgres), `pentest` (this
-container) and `web` (a small Flask app reading the same database).
-
-```
-
-▶ docker compose up --build
-
-```
-
-Then open `http://localhost:8080` and run a scan from the `pentest` container:
-
-```
-
-▶ docker compose exec pentest ./pentest.py -d example.com
-
-```
-
-Each tool's result (status, report content or a link to it) is written to Postgres as
-soon as it finishes and shows up on the web page without needing to re-run anything.
-This is entirely optional: running `pentest.py` without `PGHOST` set (e.g. with the plain
-`docker run` commands above) works exactly as before, with no database involved.
-
-The default Postgres password (`pentest`) is for local use only — override `PGPASSWORD`
-(and `PGUSER`/`PGDATABASE`) via a `.env` file next to `docker-compose.yml` before using
-this anywhere beyond your own machine.
-
-### Mode `metasploit-auto` (matching ciblé, pour un lab local)
-
-`db_nmap` remplit la base Metasploit (audit trail, pivot manuel possible ensuite), puis un script
-msfconsole recherche des modules d'exploit correspondant aux couples techno/version déjà identifiés
-par whatweb (ceux qu'utilise aussi `sploitctl_lookup`), **vérifie** chaque module candidat avec son
-`check` (quand il en a un) et ne **lance** que ceux que ce check juge vulnérables/probables/détectés
-— pas de tir aveugle sur tout port ouvert (voir les commentaires au-dessus de `step_metasploit` dans
-`pentest.py` pour le détail : c'est l'approche `db_autopwn`, abandonnée, qu'il remplace). C'est un
-mode synchrone dédié, **hors chaîne Celery et hors Tor** (le trafic va directement à la cible, pas
-via proxychains) — prévu pour un lab local isolé et volontairement vulnérable, jamais pour une cible
-distante.
-
-Le conteneur `pentest` doit être sur le réseau du lab. Un override est fourni pour l'y rattacher
-sans coupler la stack de base ; démarrer le lab d'abord :
-
-```
-▶ cd ../vuln-lab && docker compose up -d
-▶ cd ../penforge && docker compose -f docker-compose.yml -f docker-compose.lab.yml up -d
-```
-
-Deux façons de le déclencher :
-
-1. **Automatique en fin de scan.** Un scan normal (`-d`/`-f`) ajoute metasploit-auto comme
-   **dernière étape**, après les 24 outils web, pour **toute cible** (locale ou distante).
-   Contrairement aux outils web, cette étape se connecte **toujours en direct, hors Tor** (le
-   matching ciblé et les shells inverses ne passent pas par proxychains) : sur une cible distante,
-   l'IP réelle du scanner est exposée, et les modules jugés vulnérables par leur `check` sont
-   **réellement lancés**. Désactivable avec `--no-msf` :
-
-   ```
-   ▶ docker compose exec pentest ./pentest.py -d dvwa.lab.local
-   ▶ docker compose exec pentest ./pentest.py -d dvwa.lab.local --no-msf   # sans metasploit
-   ```
-
-2. **Manuel, sur une cible/CIDR précise** (lister ET lancer, par défaut) :
-
-   ```
-   ▶ docker compose exec pentest ./pentest.py --metasploit-auto 172.20.0.0/24
-   ```
-
-Options du mode manuel : `--no-launch` (lister les candidats et leur verdict `check`, sans lancer),
-`--min-rank great` (rang minimal des modules, défaut `great` ; valeurs possibles : `manual`, `low`,
-`average`, `normal`, `good`, `great`, `excellent`), `--ports 1-1000` (ports db_nmap). Le résultat
-est enregistré
-dans `scan_steps` et visible sur `http://localhost:8080` comme n'importe quelle étape, avec le
-rapport `metasploit-report.txt`.
-
-Contournement de Tor pour le lab (étapes **web** uniquement) : le mode normal route les outils web
-via Tor/proxychains, qui ne résout ni ne route le réseau Docker interne du lab. Pour une cible
-locale (`*.lab.local`, IP/CIDR privé, `localhost`), la chaîne détecte la cible (`is_local_target`)
-et contourne Tor automatiquement ; une cible distante reste routée via Tor pour ces outils. L'étape
-metasploit-auto, elle, se connecte **toujours en direct** (hors Tor), indépendamment de la cible.
-
-Metasploit s'appuie sur une base Postgres dédiée `msf` (créée automatiquement sur le service `db`,
-séparée de la base applicative `pentest`).
-
-Note de build : le paquet `metasploit` est volumineux (~2 Go, tire Ruby) ; `docker compose build
-pentest` est donc nettement plus long qu'avant.
-
-### MCP servers (Claude Code)
-
-Both are bound to `127.0.0.1` only and have no application-level authentication.
-
-| Service | Port | Purpose |
+| Élément | Obligatoire | Rôle |
 |---|---|---|
-| `pentest-mcp` | 8766 | Read-only access to scans and their reports (`pentest_mcp.py`) |
-| `blackarch-mcp` | 8765 | BlackArch tool inventory; every run is approval-gated (L0ced/blackarch-mcp) |
+| Docker + Docker Compose v2 | Oui | Exécution de toute la stack (`db`, `redis`, `pentest`, `web`) |
+| Machine d'environ 8 cœurs / 8 Go de RAM | Recommandé | Dimensionnement par défaut de `env.exemple` |
+| **Caido** (sur l'hôte) | Oui | Proxy HTTP et historique de trafic : workflows actifs et passifs, navigation Playwright, envoi des findings |
+| **Claude Code, abonnement Max** | Oui | Étapes IA (triage, rapport de synthèse, investigation) via le CLI `claude` et `claude setup-token` |
 
-`blackarch-mcp` joins the lab network when started with `-f docker-compose.yml -f docker-compose.lab.yml`,
-so approved runs can reach `*.lab.local` targets.
+Caido et Claude Code tournent **sur l'hôte**, pas dans les conteneurs. Le conteneur `pentest` les atteint
+via `host.docker.internal`.
 
+Sans Caido ou sans abonnement Claude Code, le scan se lance quand même : seules les étapes qui en
+dépendent échouent ou sont sautées, sans bloquer le reste du pipeline. Ces deux prérequis sont
+cependant nécessaires pour utiliser PenForge dans son fonctionnement complet.
+
+## Modules
+
+**Reconnaissance et OSINT** : nmap, whois, theHarvester, Metagoofil, subfinder, httpx, domain OSINT,
+détection de spec API (OpenAPI/Swagger), katana, CeWL, LeakCheck (fuites publiques).
+
+**Analyse web** : Nuclei, Vigolium (scan natif et scan de l'historique Caido), Wapiti, Nikto, WhatWeb,
+Wafw00f, ffuf, dirsearch, dirb, sqlmap, XSSZypheron, analyse des en-têtes HTTP et du CORS, sondage des
+fichiers de sauvegarde, sondages playwright (DOM XSS, LFI, RCE/SSTI, navigation utilisateur).
+
+**Contrôles ciblés** : IDOR, SSRF (confirmation OOB), contournement de contrôle d'accès, redirection
+ouverte, WebVulnHunter (scan actif).
+
+**CMS** : WPScan (et brute-force), Joomscan, droopescan (Drupal, SilverStripe, Moodle).
+
+**Services et TLS** : nmap NSE sur les services, brute-force par défaut (SSH, FTP, MySQL), NetExec
+(SMB/LDAP anonyme), SSLScan, SSLyze, A2SV, Trivy (conteneurs et registres exposés), TruffleHog et gitleaks
+(secrets dans le trafic et dans les dépôts `.git` exposés), searchsploit.
+
+**Caido** : workflows `penforge-*` passifs (secrets, en-têtes manquants, traces d'erreur, IP internes) et
+actifs (Host alternatif, CORS réfléchi, redirection ouverte, TRACE/OPTIONS), rejoués sur les URLs du scan.
+
+**IA (Claude Code)** : triage des findings, rapport de synthèse, investigation approfondie et vérification
+active des candidats.
+
+**Modes à part** : `metasploit-auto` (matching ciblé, lab uniquement) et `net-scan` (sweep réseau CIDR).
+
+## Installation
+
+### 1. Préparer l'hôte
+
+**Caido** : installer Caido, créer un Personal Access Token (PAT) dans ses paramètres, et noter le port
+de son API GraphQL (`http://localhost:<port>/graphql`).
+
+**Claude Code** : avec un compte **Max**, générer un jeton longue durée :
+
+```bash
+claude setup-token
 ```
-claude mcp add --transport http blackarch-mcp http://127.0.0.1:8765/mcp
+
+Copier le jeton affiché : il sera utilisé comme `CLAUDE_CODE_OAUTH_TOKEN`.
+
+**Certificat du service web** : le service web est servi en HTTPS. Placer un certificat et sa clé dans
+`certs/` :
+
+```bash
+mkdir -p certs
+# certs/cert.pem et certs/key.pem (certificat auto-signé ou émis par votre CA)
 ```
 
-### Execute the pentest script inside the container like below:
+### 2. Configurer `.env`
 
-```yaml
-
-▶ docker exec -it pentest bash
-
-┌─[root@299c024d07ef]─[/src]
-└──╼ #./pentest.py --help
-
-usage: pentest.py [-h] -d DOMAIN
-
-Automated pentest orchestrator.
-
-options:
-  -h, --help           show this help message and exit
-  -d, --domain DOMAIN  Domaine cible à scanner.
-
-┌─[root@299c024d07ef]─[/src]
-└──╼ #./pentest.py -d example.com
-
+```bash
+cp env.exemple .env
 ```
 
-## Accéder aux rapports
+Renseigner au minimum :
 
-Les rapports sont générés dans `/src` à l'intérieur du container. Sur Linux, le volume est accessible directement :
+| Variable | Valeur |
+|---|---|
+| `WEB_PASSWORD` | Mot de passe de l'interface web |
+| `PENTEST_MCP_TOKEN` | `openssl rand -hex 32` |
+| `PGPASSWORD`, `PGUSER`, `PGDATABASE` | Accès PostgreSQL |
+| `REDIS_PASSWORD` | Mot de passe Redis |
+| `PENTEST_UID`, `PENTEST_GID` | Votre UID/GID (`id -u`, `id -g`) |
+| `DOCKER_GID` | GID du groupe docker de l'hôte : `getent group docker \| cut -d: -f3` |
+| `CAIDO_ENABLED` | `1` |
+| `CAIDO_GRAPHQL_URL` | `http://host.docker.internal:<port Caido>` |
+| `CAIDO_PAT` | Le PAT créé dans Caido |
+| `CAIDO_PROXY_URL` | `http://<IP passerelle Docker>:<port proxy Caido>` (étape `playwright_browse`) |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Le jeton produit par `claude setup-token` |
 
+Les clés API OSINT (Shodan, Hunter, HIBP, etc.) et `WPSCAN_API_TOKEN` sont optionnelles : leurs requêtes
+sont simplement sautées si elles sont absentes.
+
+Le mot de passe PostgreSQL par défaut ne doit pas être gardé hors d'une machine locale.
+
+### 3. Démarrer la stack
+
+```bash
+docker compose up -d --build
 ```
-▶ docker volume inspect pentest-reports
+
+Services lancés : `db` (PostgreSQL), `redis`, `pentest` (worker Celery et serveur MCP sur
+`127.0.0.1:8766`), `web` (interface sur `https://localhost:8080`).
+
+Le conteneur `pentest` est aussi rattaché au réseau `lab` (172.20.0.0/16), ce qui permet d'atteindre les
+cibles de laboratoire.
+
+## Utilisation
+
+Lancer un scan sur un domaine ou une URL :
+
+```bash
+docker compose exec pentest penforge scan -d example.com
+docker compose exec pentest penforge scan -d https://example.com/app/1/
 ```
 
-Le chemin réel est `/var/lib/docker/volumes/pentest-reports/_data`.
+Lancer plusieurs cibles depuis un fichier (une par ligne) :
 
+```bash
+docker compose exec pentest penforge scan -f cibles.txt
+```
 
-## Legal disclaimer:
+Exclure des étapes (répétable) ou désactiver l'étape Metasploit de fin de scan :
 
-Usage of this automated pentest for attacking targets without prior mutual consent is illegal. It's the end user's responsibility to obey all applicable local, state and federal laws. Developers assume no liability and are not responsible for any misuse or damage caused by this program. Only use for educational purposes.
+```bash
+docker compose exec pentest penforge scan -d example.com --exclude nikto --exclude wapiti
+docker compose exec pentest penforge scan -d example.com --no-msf
+```
+
+Autres commandes :
+
+| Commande | Effet |
+|---|---|
+| `penforge resume <scan_id>` | Reprend un scan interrompu |
+| `penforge report --scan-id <id> [--output fichier.md]` | Exporte le rapport Markdown d'un scan |
+| `penforge ai-report --scan-id <id>` | Régénère le rapport de synthèse IA d'un scan clos |
+| `penforge caido-workflows` | Installe ou met à jour les workflows `penforge-*` dans Caido |
+| `penforge net-scan <CIDR> [--udp] [--confirm-public-range]` | Scan réseau autonome (voir plus bas) |
+| `penforge metasploit-auto <cible>` | Matching Metasploit ciblé (voir plus bas) |
+
+Chaque résultat est écrit en base dès qu'il est terminé et apparaît sur `https://localhost:8080`
+sans relancer le scan.
+
+## Caido
+
+PenForge envoie chaque finding positif dans Caido, rattaché à une requête. Il crée aussi un scope
+`penforge-<domaine>` et une collection de replay pour chaque domaine.
+
+Installer les workflows PenForge une fois :
+
+```bash
+docker compose exec pentest penforge caido-workflows
+```
+
+Pour analyser l'historique Caido d'un domaine avec Vigolium (le bridge du plugin caido-vigolium n'accepte
+que la boucle locale, le script tourne donc sur l'hôte) :
+
+```bash
+scripts/caido_vigolium_import.sh example.com
+```
+
+Le fichier produit `caido-vigolium/example.com.sqlite` est lu par l'étape `vigolium_caido`.
+
+## Claude Code
+
+Les étapes IA appellent le CLI `claude` en mode non interactif (`claude -p`) avec le jeton
+`CLAUDE_CODE_OAUTH_TOKEN`. Elles consomment l'abonnement Claude Code de l'opérateur, pas une clé API
+facturée à l'usage.
+
+Le jeton `setup-token` est délivré pour l'inférence uniquement, avec un abonnement Pro, Max, Team ou
+Enterprise. Si une étape IA échoue en `401` ou ne trouve pas le modèle attendu, vérifier l'état du
+jeton (le régénérer avec `claude setup-token`) avant de relancer.
+
+Régénérer le rapport de synthèse d'un scan clos :
+
+```bash
+docker compose exec pentest penforge ai-report --scan-id 42
+```
+
+## Rapports
+
+Les rapports sont écrits dans le volume `pentest-reports`, sous `/reports/scans/<scan_id>/` dans le
+conteneur `pentest` :
+
+```bash
+docker volume inspect pentest-reports
+```
+
+Le champ `Mountpoint` donne leur emplacement sur l'hôte.
+
+## Mode `metasploit-auto` (lab local uniquement)
+
+`db_nmap` remplit la base Metasploit, puis un script msfconsole cherche les modules d'exploit qui
+correspondent aux couples technologie/version identifiés par whatweb. Chaque module candidat est vérifié
+avec son `check`, et seuls ceux que ce check juge vulnérables, probables ou détectés sont lancés.
+
+Ce mode se connecte **directement** à la cible, sans Tor. Il est prévu pour un lab isolé et volontairement
+vulnérable, jamais pour une cible distante.
+
+```bash
+docker compose exec pentest penforge metasploit-auto 172.20.0.0/24 --no-launch
+docker compose exec pentest penforge metasploit-auto 172.20.0.0/24 --min-rank great --ports 1-1000
+```
+
+En fin de scan normal, l'étape Metasploit s'exécute aussi sur **toute** cible, sauf avec `--no-msf`.
+Sur une cible distante, elle expose l'IP réelle du scanner et lance réellement les modules jugés
+vulnérables. Utiliser `--no-msf` hors lab.
+
+Le paquet `metasploit` fait environ 2 Go. Pour construire le worker sans Metasploit, mettre
+`WITH_METASPLOIT=0` dans `.env`.
+
+## Lab vulnérable
+
+Le lab (Juice Shop, DVWA, VAmPI, WebGoat, Mutillidae, derrière Traefik) se démarre avec la stack :
+
+```bash
+docker compose --profile lab up -d
+# ou
+cd vuln-lab && ./lab.sh up
+```
+
+## Mode `net-scan` (plage réseau)
+
+Scan nmap d'une plage CIDR entière, hors pipeline normal : aucun outil web n'est déclenché, car ils
+supposent une cible unique.
+
+```bash
+docker compose exec pentest penforge net-scan 192.168.1.0/24
+docker compose exec pentest penforge net-scan 192.168.1.0/24 --udp
+docker compose exec pentest penforge net-scan 203.0.113.0/24 --confirm-public-range
+```
+
+`--confirm-public-range` est requis pour toute plage non locale ou privée. C'est une confirmation
+explicite, pas une vérification de périmètre : vous êtes responsable de la plage scannée. La taille est
+plafonnée par `NET_SCAN_MAX_HOSTS` (défaut 1024, soit un /22).
+
+## Infrastructure OOB (SSRF et XXE)
+
+Les étapes `ssrf` et `wapiti` ont besoin d'un endpoint de callback accessible depuis Internet. Le service
+`web` crée à la demande `wapiti-endpoint` et `cloudflared` (tunnel public `trycloudflare.com`, sans
+authentification) quand une étape en a besoin, puis les arrête après `OOB_IDLE_STOP_S` secondes sans scan.
+
+Démarrage manuel avant un engagement, et arrêt à la fin :
+
+```bash
+docker compose --profile oob up -d
+docker compose --profile oob down
+```
+
+Si le démarrage échoue, les étapes concernées sont sautées sans bloquer le scan.
+
+## Serveur MCP (Claude Code)
+
+Le serveur `pentest-mcp` expose les scans, les rapports et des actions de contrôle à Claude Code. Il écoute
+sur `127.0.0.1:8766` et exige le jeton `PENTEST_MCP_TOKEN` :
+
+```bash
+claude mcp add --transport http pentest-mcp http://127.0.0.1:8766/mcp \
+  --header "Authorization: Bearer <PENTEST_MCP_TOKEN>"
+```
+
+## Avertissement légal
+
+L'utilisation de cet outil contre des cibles sans accord mutuel préalable est illégale. L'utilisateur final
+est responsable du respect des lois applicables. Les développeurs déclinent toute responsabilité en cas de
+mauvais usage ou de dommage. À utiliser à des fins pédagogiques et sur des systèmes dont vous avez
+l'autorisation.
