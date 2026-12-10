@@ -30,7 +30,6 @@ STEP_TIMEOUT_OVERRIDES = {
     "webvulnscan": config.WEBVULNSCAN_STEP_TIMEOUT,
     "wapiti": config.WAPITI_STEP_TIMEOUT,
     "container_scan": config.CONTAINER_SCAN_STEP_TIMEOUT,
-    "caido_workflows": config.CAIDO_WORKFLOWS_STEP_TIMEOUT,
 }
 
 

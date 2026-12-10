@@ -146,10 +146,6 @@ WEBVULNSCAN_STEP_TIMEOUT = int(os.environ.get("WEBVULNSCAN_STEP_TIMEOUT", "5400"
 # de test, un seul schéma http/https scanné — cf. steps/wapiti.py::http_redirects_to_https) malgré
 # son --max-scan-time interne de 1800s, qui n'est pas toujours respecté strictement par l'outil.
 WAPITI_STEP_TIMEOUT = int(os.environ.get("WAPITI_STEP_TIMEOUT", "4500"))
-# Workflows Caido actifs : un GET/OPTIONS/TRACE par workflow et par URL, puis attente de la fin des tâches.
-CAIDO_WORKFLOWS_STEP_TIMEOUT = int(os.environ.get("CAIDO_WORKFLOWS_STEP_TIMEOUT", "1800"))
-# Nombre maximal d'URLs du scan testées par les workflows actifs (les plus pertinentes d'abord).
-CAIDO_WORKFLOWS_MAX_URLS = int(os.environ.get("CAIDO_WORKFLOWS_MAX_URLS", "30"))
 # container_scan (Trivy) télécharge puis analyse jusqu'à CONTAINER_SCAN_MAX_IMAGES images : budget
 # dédié anticipé dès la conception (pas encore observé en conditions réelles, contrairement à
 # webvulnscan/wapiti ci-dessus), par prudence face au téléchargement d'images potentiellement
