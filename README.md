@@ -12,7 +12,7 @@ inclus). L'ancienne image Parrot OS n'est plus utilisée.
 |---|---|---|
 | Docker + Docker Compose v2 | Oui | Exécution de toute la stack (`db`, `redis`, `pentest`, `web`) |
 | Machine d'environ 8 cœurs / 8 Go de RAM | Recommandé | Dimensionnement par défaut de `env.exemple` |
-| **Caido** (sur l'hôte) | Oui | Proxy HTTP et historique de trafic : workflows actifs et passifs, navigation Playwright, envoi des findings |
+| **Caido** (sur l'hôte) | Oui | Proxy HTTP et historique de trafic : navigation Playwright, envoi des findings, import Vigolium |
 | **Claude Code, abonnement Max** | Oui | Étapes IA (triage, rapport de synthèse, investigation) via le CLI `claude` et `claude setup-token` |
 
 Caido et Claude Code tournent **sur l'hôte**, pas dans les conteneurs. Le conteneur `pentest` les atteint
@@ -39,9 +39,6 @@ ouverte, WebVulnHunter (scan actif).
 **Services et TLS** : nmap NSE sur les services, brute-force par défaut (SSH, FTP, MySQL), NetExec
 (SMB/LDAP anonyme), SSLScan, SSLyze, A2SV, Trivy (conteneurs et registres exposés), TruffleHog et gitleaks
 (secrets dans le trafic et dans les dépôts `.git` exposés), searchsploit.
-
-**Caido** : workflows `penforge-*` passifs (secrets, en-têtes manquants, traces d'erreur, IP internes) et
-actifs (Host alternatif, CORS réfléchi, redirection ouverte, TRACE/OPTIONS), rejoués sur les URLs du scan.
 
 **IA (Claude Code)** : triage des findings, rapport de synthèse, investigation approfondie et vérification
 active des candidats.
@@ -139,7 +136,6 @@ Autres commandes :
 | `penforge resume <scan_id>` | Reprend un scan interrompu |
 | `penforge report --scan-id <id> [--output fichier.md]` | Exporte le rapport Markdown d'un scan |
 | `penforge ai-report --scan-id <id>` | Régénère le rapport de synthèse IA d'un scan clos |
-| `penforge caido-workflows` | Installe ou met à jour les workflows `penforge-*` dans Caido |
 | `penforge net-scan <CIDR> [--udp] [--confirm-public-range]` | Scan réseau autonome (voir plus bas) |
 | `penforge metasploit-auto <cible>` | Matching Metasploit ciblé (voir plus bas) |
 
@@ -151,12 +147,6 @@ sans relancer le scan.
 PenForge envoie chaque finding positif dans Caido, rattaché à une requête. Il crée aussi un scope
 `penforge-<domaine>` et une collection de replay pour chaque domaine. Le mode navigation Playwright visite aussi les URLs les plus pertinentes du crawl katana
 (`PLAYWRIGHT_BROWSE_MAX_URLS`, défaut 200) à travers le proxy Caido : elles entrent dans l'historique avec leur réponse.
-
-Installer les workflows PenForge une fois :
-
-```bash
-docker compose exec pentest penforge caido-workflows
-```
 
 Pour analyser l'historique Caido d'un domaine avec Vigolium (le bridge du plugin caido-vigolium n'accepte
 que la boucle locale, le script tourne donc sur l'hôte) :
