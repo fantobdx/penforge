@@ -24,7 +24,8 @@ ARG PENTEST_GID=1000
 ARG HTTPX_VERSION=1.12.0
 ARG VIGOLIUM_VERSION=0.5.8
 
-# Tout l'outillage en un seul RUN (cache pacman et uv partagés)
+# Outillage découpé en plusieurs RUN par étape : chaque couche est mise en cache, donc un échec
+# réseau ne refait que l'étape en cours.
 # Bootstrap : paru-bin (makepkg interdit en root → user aurbuild permanent)
 # P1 : tous les packages via paru (dépôts officiels + AUR en un seul appel)
 # netexec-git (AUR, source, pas de paquet -bin) : compile Rust + Python, build plus long que les
@@ -52,13 +53,31 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
     && sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf \
     || sed -i '/^\[options\]/a ParallelDownloads = 10' /etc/pacman.conf && \
     echo "OPTIONS=(!debug !strip)" >> /etc/makepkg.conf && \
-    pacman -Syu --noconfirm --needed base-devel git && \
+    pacman -Syu --noconfirm --needed base-devel git curl && \
     useradd -r -m aurbuild && \
     echo 'aurbuild ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers && \
     su - aurbuild -c 'git clone https://aur.archlinux.org/paru-bin.git ~/paru-bin && cd ~/paru-bin && makepkg -si --noconfirm' && \
-    rm -rf /home/aurbuild/paru-bin && \
+    rm -rf /home/aurbuild/paru-bin
+
+# Clé PGP de python-dsinternals (dépendance de netexec-git) : absente des serveurs de clés,
+# publiée par l'auteur sur GitHub. Import dans le trousseau d'aurbuild avec contrôle d'empreinte.
+RUN su - aurbuild -c 'curl -fsSL https://github.com/p0dalirius.gpg | gpg --batch --import && gpg --with-colons --list-keys | grep -q "^fpr:::::::::1E9ED6000B97C180E3054AAA486041AD6E31728F:"'
+
+# Clonage séquentiel des 42 dépôts AUR (dépendances transitives incluses) dans le cache de paru.
+# aur-fetch (utilisé par paru) ouvre jusqu'à 20 connexions simultanées et annule tout le lot au
+# premier échec TLS : c'est ce qui faisait échouer le build. Un dépôt pré-cloné a un .SRCINFO à
+# jour, paru ne le re-télécharge donc pas. maigret est fourni par PyPI (extra worker), pas par AUR.
+# Liste à recalculer si une dépendance AUR change.
+RUN su - aurbuild -c 'mkdir -p ~/.cache/paru/clone && cd ~/.cache/paru/clone && \
+    for p in ffuf nuclei-bin katana-bin trufflehog-bin phoneinfoga-bin subfinder-bin wafw00f whatweb joomscan \
+      sherlock-git holehe-git netexec-git python-torrequest python-aardwolf python-asyauth python-asysocks \
+      python-bloodhound-ce-git python-certihound python-certipy-nxc python-dploot python-dsinternals \
+      python-libnmap python-lsassy python-masky python-minikerberos python-msldap python-neo4j python-pylnk3 \
+      python-pynfsclient-pennyw0rth-git python-pypsrp python-pypykatz python-terminaltables3 python-unicrypto \
+      python-asn1tools python-arc4 python-winacl python-ldap3-ad-auth python-questionary python-aiowinreg \
+      python-aiosmb python-aesedb python-bitstruct; do git clone --no-progress -- https://aur.archlinux.org/$p.git $p || exit 1; done' && \
     su - aurbuild -c 'paru -S --noconfirm --skipreview --noprovides --needed --mflags "--nocheck" \
-      python curl openssl ca-certificates traceroute whois unzip go \
+      python curl openssl ca-certificates traceroute whois unzip \
       postgresql-libs libssh libpcap libxslt \
       python-lxml python-legacy-cgi python-defusedxml \
       perl-libwww perl-lwp-protocol-https perl-json perl-xml-writer \
@@ -69,17 +88,21 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
       nss nspr alsa-lib at-spi2-core libxcomposite libxdamage \
       libxfixes libxrandr libdrm mesa pango cairo libxkbcommon \
       ffuf sslscan nuclei-bin katana-bin trufflehog-bin phoneinfoga-bin subfinder-bin \
-      wafw00f whatweb wpscan joomscan sherlock-git holehe-git maigret \
+      wafw00f whatweb wpscan joomscan sherlock-git holehe-git \
       nodejs npm \
       netexec-git trivy' && \
-    npm install -g @anthropic-ai/claude-code && \
-    node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs" && \
-    if [ "$WITH_METASPLOIT" = "1" ]; then \
+    rm -rf /var/cache/pacman/pkg/* /home/aurbuild/.cache/paru
+
+RUN npm install -g @anthropic-ai/claude-code && \
+    node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+
+RUN if [ "$WITH_METASPLOIT" = "1" ]; then \
       su - aurbuild -c 'paru -S --noconfirm --skipreview --noprovides --needed --mflags "--nocheck" metasploit'; \
     fi && \
     rm -rf /home/aurbuild/.cache/paru && \
-    rm -rf /var/lib/pacman/sync/ && \
-    git clone --depth 1 https://github.com/sullo/nikto /opt/nikto && \
+    rm -rf /var/cache/pacman/pkg/* /var/lib/pacman/sync/*
+
+RUN git clone --depth 1 https://github.com/sullo/nikto /opt/nikto && \
     rm -rf /opt/nikto/.git && \
     chmod +x /opt/nikto/program/nikto.pl && \
     ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto && \
@@ -92,13 +115,15 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
     chmod +x /usr/local/bin/phoneinfoga && \
     curl -fsSL "https://github.com/vigolium/vigolium/releases/download/v${VIGOLIUM_VERSION}/vigolium_${VIGOLIUM_VERSION}_linux_amd64.tar.gz" \
       | tar -xz -C /usr/local/bin vigolium && \
-    chmod +x /usr/local/bin/vigolium && \
-    uv venv /venv && \
+    chmod +x /usr/local/bin/vigolium
+
+RUN uv venv /venv && \
     uv pip install -p /venv pycurl && \
     uv pip install -p /venv \
       mechanize psycopg2-binary "celery[redis]==5.7.0" pysaucenao \
-      dirsearch && \
-    git clone --depth 1 https://github.com/laramies/theHarvester.git /src/theHarvester && \
+      dirsearch
+
+RUN git clone --depth 1 https://github.com/laramies/theHarvester.git /src/theHarvester && \
     uv pip install -p /venv /src/theHarvester && \
     rm -rf /src/theHarvester && \
     git clone --depth 1 https://github.com/opsdisk/metagoofil.git /src/metagoofil && \
@@ -113,17 +138,20 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
     git clone --filter=blob:none https://github.com/CyberPrince-hub/XSSZypheron.git /src/XSSZypheron && \
     git -C /src/XSSZypheron checkout ba4fec89cf9aa133eccb0bf08f0c241e23eb9e5a && \
     uv pip install -p /venv -r /src/XSSZypheron/requirements.txt && \
-    rm -rf /src/XSSZypheron/.git && \
-    git clone --depth 1 https://github.com/digininja/CeWL.git /src/CeWL && \
+    rm -rf /src/XSSZypheron/.git
+
+RUN git clone --depth 1 https://github.com/digininja/CeWL.git /src/CeWL && \
     cd /src/CeWL && bundle install && \
     chmod +x /src/CeWL/cewl.rb && \
     ln -sf /src/CeWL/cewl.rb /usr/local/bin/cewl && \
-    rm -rf /src/CeWL/.git && \
-    uv pip install -p /venv \
+    rm -rf /src/CeWL/.git
+
+RUN uv pip install -p /venv \
       "setuptools==84.2.1" droopescan "cement<3" wapiti3 defusedxml defusedcsv requests requests-ntlm requests-toolbelt \
       "sslyze>=6" "cryptography" "zombie-imp" stamina git-dumper PicImageSearch pillow aiohttp \
-      "playwright==1.65.2" playwright-stealth ddddocr chardet legacy-cgi "mcp<2" && \
-    nuclei -update-templates -update-template-dir /opt/nuclei-templates && \
+      "playwright==1.65.2" playwright-stealth ddddocr chardet legacy-cgi "mcp<2"
+
+RUN nuclei -update-templates -update-template-dir /opt/nuclei-templates && \
     chmod -R a+rX /opt/nuclei-templates && \
     cp /usr/local/bin/httpx /venv/bin/httpx
 
@@ -132,7 +160,8 @@ RUN grep -qE '^#?ParallelDownloads' /etc/pacman.conf \
 COPY --chown=${PENTEST_UID}:${PENTEST_GID} pyproject.toml /src/penforge/
 RUN mkdir -p /src/penforge/src/penforge && \
     touch /src/penforge/src/penforge/__init__.py && \
-    uv pip install --no-cache -p /venv -e "/src/penforge[worker]"
+    uv pip install --no-cache -p /venv -e "/src/penforge[worker]" && \
+    rm -rf /var/cache/pacman/pkg/*
 COPY --chown=${PENTEST_UID}:${PENTEST_GID} src/ /src/penforge/src/
 
 # playwright chromium : pré-téléchargé hors build (uv run --with playwright python -m playwright install chromium,

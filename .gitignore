@@ -4,4 +4,7 @@ __pycache__/
 *.pyc
 pentest-reports/
 vuln-lab/vulhub/
+playwright-browsers/
 CLAUDE.md
+caido-vigolium/
+config/theharvester/

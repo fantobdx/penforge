@@ -45,7 +45,8 @@ if (strlen($session_id) == 6 && ctype_alnum($session_id))
             "method" => $method
         );
     }
-    echo json_encode($by_path_id, JSON_PRETTY_PRINT);
+    // (object) : garantit un objet JSON même vide ou à clé unique "0" (sinon PHP sérialise une liste).
+    echo json_encode((object) $by_path_id, JSON_PRETTY_PRINT);
     // var_dump($by_path_id);
 }
 

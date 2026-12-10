@@ -18,6 +18,13 @@
   <a href="/scan/{{ scan.id }}/live">Voir les logs{% if not scan.finished_at %} en direct{% endif %}</a>
   · <a href="/scan/{{ scan.id }}/export">Rapport imprimable</a>
   · <a href="/scan/{{ scan.id }}/export.md">Export Markdown</a>
+  · <a href="/scan/{{ scan.id }}/download-all">Tout télécharger (zip)</a>
+  {% if ai_report_step and ai_report_step.status == "OK" %}
+  · <a href="/scan/{{ scan.id }}/ai-report">Rapport de synthèse IA</a>
+  · <a href="/scan/{{ scan.id }}/ai-report.md">Rapport IA (Markdown)</a>
+  {% elif ai_report_step and ai_report_step.status == "FAIL" %}
+  · <span class="note">Rapport IA non disponible</span>
+  {% endif %}
 </p>
 
 <p>
@@ -51,8 +58,22 @@
       <div style="border-bottom: 1px solid var(--border); padding: 0.6rem 0; margin-bottom: 0.4rem;">
         <strong>{{ f.title }}</strong>
         <span class="status status-SKIP" style="font-size:0.75em; margin-left:0.5rem;">{{ f.step_id }}</span>
-        {% if f.detail %}<p style="margin: 0.3rem 0; font-size:0.9em; color:var(--text-muted);">{{ f.detail }}</p>{% endif %}
-        {% if f.recommendation %}<p class="note" style="margin: 0.2rem 0;"><em>Recommandation :</em> {{ f.recommendation }}</p>{% endif %}
+        {% if f.verification %}<span class="verif verif-{{ f.verification }}" style="margin-left:0.3rem;">{{ {"candidate": "candidat IA", "confirmed": "confirmé IA", "rejected": "rejeté par vérification IA", "inconclusive": "vérification IA non concluante"}[f.verification] }}</span>{% endif %}
+        {% if f.confidence is not none and f.confidence < 100 %}<span class="verif" style="margin-left:0.3rem; background:var(--surface); color:var(--text-muted);">confiance {{ f.confidence }}%</span>{% endif %}
+        {% if f.detail %}<p style="margin: 0.3rem 0; font-size:0.9em; color:var(--text-muted); white-space: pre-line;">{{ f.detail | linkify }}</p>{% endif %}
+        {% if f.evidence %}<p class="note" style="margin: 0.2rem 0; white-space: pre-line;"><em>Preuve :</em> {{ f.evidence | linkify }}</p>{% endif %}
+        {% if f.recommendation %}<p class="note" style="margin: 0.2rem 0; white-space: pre-line;"><em>Recommandation :</em> {{ f.recommendation | linkify }}</p>{% endif %}
+        {% if f.commands %}
+        <div style="margin: 0.4rem 0 0;">
+          {% for c in f.commands %}
+          <div class="cmd-row">
+            <code id="cmd-{{ f.id }}-{{ loop.index }}">{{ c.command }}</code>
+            <button type="button" class="cmd-copy-btn" onclick="copyCommand(this, 'cmd-{{ f.id }}-{{ loop.index }}')">{{ c.label }} — Copier</button>
+          </div>
+          {% if c.risk_note %}<p class="cmd-risk">{{ c.risk_note }}</p>{% endif %}
+          {% endfor %}
+        </div>
+        {% endif %}
       </div>
       {% endfor %}
     </div>
@@ -69,7 +90,12 @@
       {% for step in steps %}
       <tr>
         <td><a href="#step-{{ step.step_id }}">{{ step.label }}</a></td>
-        <td><span class="status status-{{ step.status }}">{{ step.status }}</span></td>
+        <td>
+          <span class="status status-{{ step.status }}">{{ step.status }}</span>
+          {% if step.status == "RUNNING" %}
+          <span class="elapsed" data-started="{{ step.recorded_at.isoformat() }}"></span>
+          {% endif %}
+        </td>
         <td>{{ step.note or "-" }}</td>
       </tr>
       {% endfor %}
@@ -84,9 +110,15 @@
     <h2>
       {{ step.label }}
       <span class="status status-{{ step.status }}">{{ step.status }}</span>
+      {% if step.status == "RUNNING" %}
+      <span class="elapsed" data-started="{{ step.recorded_at.isoformat() }}"></span>
+      {% endif %}
     </h2>
     <div class="step-actions" onclick="event.stopPropagation()">
       <a href="/scan/{{ scan.id }}/live?step={{ step.step_id }}" style="font-size:0.8em;">logs</a>
+      {% if step.has_file %}
+      <a href="/scan/{{ scan.id }}/step/{{ step.step_id }}/download" style="font-size:0.8em;">télécharger</a>
+      {% endif %}
       {% if step.status == "RUNNING" %}
       <form method="post" action="/scan/{{ scan.id }}/step/{{ step.step_id }}/skip"
             onsubmit="return confirm('Sauter {{ step.label }} et continuer le scan ?');">
@@ -104,11 +136,19 @@
   <div class="step-body">
     {% if step.note %}<p class="note">{{ step.note }}</p>{% endif %}
     {% if step.report_content %}
+      {% if step.report_kind == 'html' %}
+      <iframe class="report-frame" sandbox="" srcdoc="{{ step.report_content }}"></iframe>
+      {% else %}
       <pre>{{ step.report_content }}</pre>
-    {% elif step.has_file %}
-      <p><a href="/scan/{{ scan.id }}/step/{{ step.step_id }}/file">Voir le rapport ({{ step.report_path }})</a></p>
-    {% else %}
+      {% endif %}
+    {% elif not step.has_file %}
       <p>Pas de contenu enregistré{% if step.report_path %} ({{ step.report_path }}){% endif %}.</p>
+    {% endif %}
+    {% if step.has_file %}
+    <p>
+      <a href="/scan/{{ scan.id }}/step/{{ step.step_id }}/file">Voir le fichier brut</a>
+      · <a href="/scan/{{ scan.id }}/step/{{ step.step_id }}/download">Télécharger</a>
+    </p>
     {% endif %}
   </div>
 </div>
@@ -123,6 +163,22 @@
     return 'step_open_' + scanId + '_' + stepId;
   }
 
+  function formatElapsed(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return m > 0 ? `en cours depuis ${m}m ${s}s` : `en cours depuis ${s}s`;
+  }
+
+  function tickElapsed() {
+    document.querySelectorAll('.elapsed[data-started]').forEach(function (el) {
+      const started = new Date(el.dataset.started).getTime();
+      if (!isNaN(started)) el.textContent = formatElapsed(Date.now() - started);
+    });
+  }
+  tickElapsed();
+  setInterval(tickElapsed, 1000);
+
   document.querySelectorAll('.step-block').forEach(function (block) {
     const stepId = block.dataset.step;
     const status = block.dataset.status;
@@ -136,6 +192,31 @@
     const isOpen = block.classList.toggle('open');
     try { localStorage.setItem('step_open_' + scanId + '_' + stepId, isOpen ? '1' : '0'); } catch(e) {}
   };
+
+  window.copyCommand = function (btn, codeId) {
+    const text = document.getElementById(codeId).textContent;
+    const done = function () {
+      const original = btn.textContent;
+      btn.textContent = 'Copié !';
+      setTimeout(function () { btn.textContent = original; }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
+    } else {
+      fallbackCopy(text, done);
+    }
+  };
+
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) {}
+    document.body.removeChild(ta);
+  }
 })();
 </script>
 {% endblock %}

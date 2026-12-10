@@ -18,7 +18,7 @@ STEP_DEPENDENCIES = {
     "whatweb": ("sploitctl_lookup", "metasploit", "wpscan", "joomscan",
                 "droopescan_drupal", "droopescan_silverstripe", "droopescan_moodle", "ai_triage"),
     "katana": ("ffuf", "trufflehog_web", "sqlmap", "open_redirect", "idor", "ssrf",
-               "domain_osint", "api_spec_scan", "webvulnscan"),
+               "domain_osint", "api_spec_scan", "webvulnscan", "caido_workflows"),
     # domain_osint fusionne les URLs Wayback à paramètre dans crawl-urls.txt (cf.
     # steps/domain_osint.py::_merge_wayback_into_crawl) : il doit tourner après katana (qui écrit
     # ce fichier via -o, l'écraserait sinon) et avant les étapes qui le lisent, pour qu'elles
@@ -26,17 +26,25 @@ STEP_DEPENDENCIES = {
     # api_spec_scan doit aussi attendre domain_osint (pas seulement katana) : les deux font un
     # append sur le même crawl-urls.txt (cf. steps/api_spec_scan.py::_merge_into_crawl) et seraient
     # sinon planifiés dans la même vague, avec un risque d'écriture concurrente sur ce fichier.
-    "domain_osint": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan", "api_spec_scan"),
-    "api_spec_scan": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan"),
+    "domain_osint": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan", "api_spec_scan",
+                     "caido_workflows"),
+    "api_spec_scan": ("ffuf", "sqlmap", "open_redirect", "idor", "ssrf", "webvulnscan", "caido_workflows"),
+    # caido_workflows teste les URLs découvertes (crawl-urls.txt, httpx-live.txt, dirb, ffuf) et relit
+    # l'historique que la navigation proxifiée a rempli (playwright_browse).
+    "playwright_browse": ("caido_workflows",),
     "wpscan": ("wp_bruteforce",),
     "wp_bruteforce": ("credential_spray",),
-    "httpx": ("dirsearch", "nikto", "nuclei", "dirb", "vigolium", "ai_triage"),
+    # service_scan/service_bruteforce lisent les findings nmap (ports/services ouverts) : ils
+    # attendent donc nmap. nmap étant en phase 1, cette dépendance est déjà garantie par _plan_waves
+    # (toute étape de phase 2 attend la phase 1), mais on la rend explicite pour la lisibilité.
+    "nmap": ("service_scan", "service_bruteforce"),
+    "httpx": ("dirsearch", "nikto", "nuclei", "dirb", "vigolium", "ai_triage", "caido_workflows"),
     # wpscan lit ces 3 rapports pour repérer des sous-domaines WordPress supplémentaires à scanner
     # (cf. steps/wpscan.py::_extra_wp_targets) : il doit donc attendre qu'ils soient écrits.
-    "dirb": ("auth_bypass", "wpscan"),
+    "dirb": ("auth_bypass", "wpscan", "caido_workflows"),
     "nikto": ("wpscan",),
     "dirsearch": ("wpscan",),
-    "ffuf": ("auth_bypass",),
+    "ffuf": ("auth_bypass", "caido_workflows"),
     # ai_triage n'a de sens que s'il tourne AVANT les étapes qu'il peut sauter : sinon il devient
     # un simple pair de whatweb/httpx et _plan_waves (capacité limitée, ordre de STEPS) le relègue
     # en fin de scan quand il n'y a plus rien à trier (cf. scan 7 : une seule étape restante lors
@@ -55,6 +63,7 @@ STEP_DEPENDENCIES = {
 SHARED_HOST_SKIP_STEPS = frozenset({
     "whois", "theharvester", "subfinder", "domain_osint", "metagoofil",
     "nmap", "metasploit", "credential_spray", "wp_bruteforce", "smb_enum", "container_scan",
+    "service_scan", "service_bruteforce",
 })
 
 # Étapes de creusement IA : relisent les rapports de toutes les autres étapes (cf. _plan_waves).

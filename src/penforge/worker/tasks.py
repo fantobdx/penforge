@@ -9,13 +9,14 @@ from penforge.worker.app import app
 from penforge.pentest.proxy import is_local_target, set_proxy_conf
 from penforge.pentest.tor import write_proxychains_conf, start_tor_pool
 from penforge.pentest.vigolium_remote import bootstrap as _bootstrap_vigolium
-from penforge.pentest.runner import execute_step, log_error
+from penforge.pentest.runner import execute_step, log_error, log_info
 from penforge.pentest import chaining as _chaining
 from penforge.pentest.steps import STEP_LABEL
 from penforge.db import scans as _db_scans
 from penforge.db import steps as _db_steps
 from penforge.db import tor as _db_tor
 from penforge.db import domain_slots as _db_domain_slots
+from penforge.db import tool_locks as _db_tool_locks
 from penforge.ioc.extract import write_report as _ioc_write_report
 import penforge.pentest.proxy as _proxy
 
@@ -29,6 +30,7 @@ STEP_TIMEOUT_OVERRIDES = {
     "webvulnscan": config.WEBVULNSCAN_STEP_TIMEOUT,
     "wapiti": config.WAPITI_STEP_TIMEOUT,
     "container_scan": config.CONTAINER_SCAN_STEP_TIMEOUT,
+    "caido_workflows": config.CAIDO_WORKFLOWS_STEP_TIMEOUT,
 }
 
 
@@ -37,6 +39,16 @@ def _step_timeout_kwargs(step_id):
     if soft is None:
         return {}
     return {"soft_time_limit": soft, "time_limit": soft + config.STEP_KILL_GRACE + config.STEP_HARD_LIMIT_MARGIN}
+
+
+# Attente d'un verrou d'outil occupé par un autre domaine (cf. run_step_task) : même logique de
+# retry que l'acquisition d'un port Tor. Un attendeur patiente au plus ~(MAX_CONCURRENT_DOMAINS-1)
+# exécutions de l'outil le plus long (le nombre de détenteurs simultanés d'un même outil est borné
+# par MAX_CONCURRENT_DOMAINS), d'où une marge large sur max_retries.
+_TOOL_LOCK_COUNTDOWN = 20
+_LONGEST_STEP_LIMIT = (max(config.STEP_TIMEOUT, *STEP_TIMEOUT_OVERRIDES.values())
+                       + config.STEP_KILL_GRACE + config.STEP_HARD_LIMIT_MARGIN)
+_TOOL_LOCK_MAX_RETRIES = (config.MAX_CONCURRENT_DOMAINS * _LONGEST_STEP_LIMIT) // _TOOL_LOCK_COUNTDOWN + 10
 
 
 def _get_redis():
@@ -83,6 +95,10 @@ def _on_worker_ready(**_kwargs):
         _db_domain_slots.register_domain_slots(config.MAX_CONCURRENT_DOMAINS)
     except Exception as exc:
         log_error(f"register_domain_slots a échoué (schéma DB manquant ?) : {exc}")
+    try:
+        _db_tool_locks.reset_tool_locks()
+    except Exception as exc:
+        log_error(f"reset_tool_locks a échoué (schéma DB manquant ?) : {exc}")
     threading.Thread(target=_bootstrap_vigolium_background, name="vigolium-doctor", daemon=True).start()
     available = start_tor_pool()
     if not available:
@@ -100,6 +116,11 @@ def run_step_task(self, scan_id, domain, step_id):
     if _db_steps.step_task_recorded(self.request.id):
         _db_steps.fail_interrupted_step(self.request.id)
         return "DUPLICATE"
+    # Tâche orpheline : scan supprimé pendant que la tâche attendait dans la file. Sans ce contrôle,
+    # l'INSERT dans scan_steps viole la clé étrangère et fait échouer le chord de la vague.
+    if not _db_scans.scan_exists(scan_id):
+        log_info(f"tâche {step_id} orpheline : scan {scan_id} absent de la base, tâche ignorée")
+        return "ORPHAN"
     local = is_local_target(domain)
     _proxy.USE_TOR = not local
 
@@ -125,6 +146,13 @@ def run_step_task(self, scan_id, domain, step_id):
                 raise self.retry(countdown=30, max_retries=config.STEP_TIMEOUT // 30)
             _proxy.set_current_tor_port(port)
 
+        # Sérialisation globale par outil : un step_id ne tourne que pour un scan à la fois sur
+        # toute la machine (cibles locales comme distantes). Occupé par un autre domaine -> on
+        # relâche tout (le finally libère le port Tor) et on réessaie, sans immobiliser le process
+        # du pool ni retenir le port pendant l'attente.
+        if not _db_tool_locks.acquire_tool_lock(step_id, self.request.id):
+            raise self.retry(countdown=_TOOL_LOCK_COUNTDOWN, max_retries=_TOOL_LOCK_MAX_RETRIES)
+
         scan_dir = os.path.join(config.SCANS_ROOT, str(scan_id))
         os.makedirs(scan_dir, exist_ok=True)
         conf_path = None
@@ -147,6 +175,7 @@ def run_step_task(self, scan_id, domain, step_id):
             if conf_path and os.path.exists(conf_path):
                 os.remove(conf_path)
     finally:
+        _db_tool_locks.release_tool_lock(self.request.id)
         _proxy.set_current_tor_port(None)
         if port is not None:
             _db_tor.release_tor_port(port)
@@ -163,6 +192,13 @@ def _on_step_task_lost(task_id=None, **_kwargs):
         _db_steps.fail_interrupted_step(task_id)
     except Exception as exc:  # noqa: BLE001
         log_error(f"fail_interrupted_step a échoué pour la tâche {task_id} : {exc}")
+    # Le finally de run_step_task ne s'exécute pas quand l'enfant prefork est hard-killé : libérer
+    # ici le verrou d'outil, sinon cet outil resterait bloqué pour tous les domaines jusqu'au
+    # redémarrage du worker (contrairement à un port Tor, une fuite ici gèle la sérialisation).
+    try:
+        _db_tool_locks.release_tool_lock(task_id)
+    except Exception as exc:  # noqa: BLE001
+        log_error(f"release_tool_lock a échoué pour la tâche {task_id} : {exc}")
 
 
 def _release_domain_slot_and_dispatch_pending(scan_id):

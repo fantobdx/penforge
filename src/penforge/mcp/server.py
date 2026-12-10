@@ -12,25 +12,37 @@ Outils de contrôle :
   start_scan        - démarre un nouveau scan
   skip_step         - saute une étape RUNNING sans arrêter le scan
   set_scan_priority - change la priorité d'un scan existant
+
+Sondes système (supervision de la page /system du web) :
+  probe_connections - connexions TCP du container worker
+  probe_processes   - processus du container worker
+
+Accès : jeton partagé en en-tête `Authorization: Bearer <PENTEST_MCP_TOKEN>`.
 """
 
 import base64
+import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 
 import psycopg2
+import uvicorn
 
 from mcp.server.fastmcp import FastMCP
+from starlette.responses import PlainTextResponse
 
 from penforge import config
 from penforge.db.connection import MAX_REPORT_BYTES, REPORTS_ROOT, _cursor, resolve_report_path, ensure_database
 from penforge.db.scans import PRIORITY_CHOICES, set_scan_priority as _set_scan_priority
 from penforge.db.steps import request_skip as _request_skip
+from penforge.db import ai_triage as _db_ai_triage
 from penforge.pentest.steps import excludable_steps as _get_excludable_steps
+from penforge.probes import collect_connections, collect_processes, local_run
 from penforge.config import DOMAIN_RE
 from penforge.worker.scheduler import start_scan as _scheduler_start_scan
 
@@ -48,7 +60,12 @@ mcp = FastMCP(
         "indépendantes pouvant tourner en parallèle pour un même scan). Toute autre action de "
         "contrôle (arrêt, reprise, relance d'un outil déjà terminé) reste réservée à l'interface web. "
         "scan_findings retourne les findings automatiques extraits des rapports (wpscan, nuclei, "
-        "sqlmap…) classés par sévérité : critical > high > medium > low > info."
+        "sqlmap…) classés par sévérité : critical > high > medium > low > info. Chaque finding "
+        "porte aussi `commands` : des commandes prêtes à exécuter, construites avec les valeurs "
+        "réelles trouvées (URL, user/pass, paramètre, payload…), et `confidence` (0-100, 100 par "
+        "défaut) : un score plus bas signale un candidat à vérifier manuellement plutôt qu'une "
+        "découverte confirmée. ai_triage_decisions retourne les décisions skip/keep prises par le "
+        "step optionnel ai_triage sur les étapes restantes d'un scan, pour audit."
     ),
     host=os.environ.get("PENTEST_MCP_HOST", "0.0.0.0"),
     port=int(os.environ.get("PENTEST_MCP_PORT", "8766")),
@@ -189,12 +206,18 @@ def step_report_file(scan_id: str, step_id: str, encoded_path: str) -> str:
 @mcp.tool()
 def scan_findings(scan_id: str) -> str:
     """Findings automatiques extraits des rapports après chaque étape OK.
-    Classés par sévérité décroissante : critical → high → medium → low → info."""
+    Classés par sévérité décroissante : critical → high → medium → low → info.
+    Exclut par défaut les candidats qu'ai_active_verify a déjà testés en vrai (requête HTTP réelle)
+    et formellement écartés (verification='rejected') : ceux-là sont déjà résolus, les renvoyer
+    comme n'importe quel autre finding ferait revérifier à la main un résultat déjà obtenu par le
+    pipeline. `verification` (candidate/confirmed/rejected/inconclusive/None) reste exposé sur les
+    findings restants, pour distinguer un résultat déjà confirmé d'un candidat encore ouvert."""
     with _cursor() as cur:
         cur.execute(
             """
-            SELECT step_id, severity, title, detail, recommendation, created_at
-            FROM findings WHERE scan_id = %s
+            SELECT step_id, severity, title, detail, recommendation, commands, confidence,
+                   verification, created_at
+            FROM findings WHERE scan_id = %s AND verification IS DISTINCT FROM 'rejected'
             ORDER BY
                 CASE severity
                     WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
@@ -205,6 +228,14 @@ def scan_findings(scan_id: str) -> str:
         )
         rows = _rows_as_dicts(cur)
     return json.dumps(rows, default=str, ensure_ascii=False)
+
+
+@mcp.resource("scan://{scan_id}/ai_triage")
+@mcp.tool()
+def ai_triage_decisions(scan_id: str) -> str:
+    """Décisions prises par le step ai_triage (skip/keep par step_id), pour audit : jamais
+    exécutées directement, seulement lues par pentest.chaining.pending_skips()."""
+    return json.dumps(_db_ai_triage.get_decisions(scan_id), default=str, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -348,6 +379,8 @@ def run_exploit(scan_id: str, module: str, options: dict[str, str] | None = None
     module  : chemin complet, ex. exploit/linux/http/nginx_chunked_size
     options : options MSF supplémentaires {NOM: valeur}
     Retourne immédiatement. Suivre avec step_report(scan_id, 'run_exploit_<module_court>')."""
+    if shutil.which("msfconsole") is None:
+        return json.dumps({"error": "metasploit non installé dans cette image (WITH_METASPLOIT=0)"})
     if not _MODULE_RE.match(module):
         return json.dumps({"error": f"module invalide : {module!r}"})
     opts = options or {}
@@ -407,5 +440,39 @@ def run_exploit(scan_id: str, module: str, options: dict[str, str] | None = None
     })
 
 
+@mcp.tool()
+def probe_connections() -> str:
+    """Connexions TCP ouvertes dans le container worker."""
+    return json.dumps(collect_connections(local_run), ensure_ascii=False)
+
+
+@mcp.tool()
+def probe_processes() -> str:
+    """Processus en cours dans le container worker."""
+    return json.dumps(collect_processes(local_run), ensure_ascii=False)
+
+
+class _BearerAuth:
+    def __init__(self, app, token):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            supplied = dict(scope["headers"]).get(b"authorization", b"")
+            if not hmac.compare_digest(supplied, self.expected):
+                await PlainTextResponse("unauthorized", status_code=401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    token = os.environ.get("PENTEST_MCP_TOKEN")
+    if not token:
+        raise SystemExit("PENTEST_MCP_TOKEN doit être défini")
+    uvicorn.run(
+        _BearerAuth(mcp.streamable_http_app(), token),
+        host=mcp.settings.host,
+        port=mcp.settings.port,
+        log_level=mcp.settings.log_level.lower(),
+    )

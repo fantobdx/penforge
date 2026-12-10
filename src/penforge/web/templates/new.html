@@ -2,15 +2,15 @@
 {% block title %}Nouveau scan{% endblock %}
 {% block content %}
 <h1>Nouveau scan</h1>
-{% if no_domain %}
-  <p class="error">Aucun domaine saisi.</p>
+{% if no_target %}
+  <p class="error">Aucune cible saisie.</p>
 {% endif %}
 {% if invalid %}
-  <p class="error">Domaines invalides, rien n'a été ajouté : {{ invalid | join(", ") }}</p>
+  <p class="error">Cibles invalides, rien n'a été ajouté : {{ invalid | join(", ") }}</p>
 {% endif %}
 <form method="post" action="/jobs" enctype="multipart/form-data">
-  <p>Un domaine par ligne. Les lignes vides et celles commençant par <code>#</code> sont ignorées.</p>
-  <textarea name="domains" placeholder="exemple.com&#10;autre-domaine.fr">{{ domains_text }}</textarea>
+  <p>Un domaine ou une URL http(s) par ligne (ex. <code>https://site.com/app/1/</code>). Les lignes vides et celles commençant par <code>#</code> sont ignorées.</p>
+  <textarea name="domains" placeholder="exemple.com&#10;https://autre-site.fr/app/1/">{{ domains_text }}</textarea>
   <p>Ou importer un fichier texte : <input type="file" name="file" accept=".txt,text/plain"></p>
   <fieldset>
     <legend>Priorité</legend>

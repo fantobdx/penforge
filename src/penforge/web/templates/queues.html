@@ -13,17 +13,13 @@
 <canvas id="tor-chart" height="120"></canvas>
 <h2>Redis</h2>
 <canvas id="redis-chart" height="120"></canvas>
-<h2>Tâches en attente (<span id="pending-count">0</span>)</h2>
+<h2>Tâches (<span id="tasks-count">0</span>)</h2>
 <table>
-  <thead><tr><th>Tâche</th><th>Arguments</th></tr></thead>
-  <tbody id="pending-body"></tbody>
+  <thead><tr><th>Tâche</th><th>Arguments</th><th>Statut</th></tr></thead>
+  <tbody id="tasks-body"></tbody>
 </table>
-<h2>Tâches en cours (<span id="unacked-count">0</span>)</h2>
-<table>
-  <thead><tr><th>Tâche</th><th>Arguments</th></tr></thead>
-  <tbody id="unacked-body"></tbody>
-</table>
-<h2>Journal de la file</h2>
+<h2>Historique récent</h2>
+<p>Tâches qui ont quitté la file (terminées, remises en file ou retirées). Les tâches encore en attente ou en cours sont dans le tableau ci-dessus, pas répétées ici.</p>
 <table>
   <thead><tr><th>Heure</th><th>Événement</th><th>Tâche</th><th>Arguments</th></tr></thead>
   <tbody id="events-body"></tbody>
@@ -39,6 +35,8 @@
   const labels = [];
   const series = { pending: [], unacked: [], busy: [], capacity: [], memory_mb: [], clients: [], tor_rotations: [] };
   const events = [];
+  const ENTERING_EVENTS = new Set(["en file", "prise par un worker"]);
+  let currentIds = new Set();
 
   function line(label, data, color, options = {}) {
     return { label, data, borderColor: color, backgroundColor: color, pointRadius: 0, tension: 0.2, ...options };
@@ -134,8 +132,12 @@
   }
 
   function appendEvents(batch) {
-    if (batch.length === 0) return;
-    for (const event of batch) {
+    // Une tâche encore présente dans le tableau "Tâches" n'a pas besoin d'y réapparaître aussi
+    // ici : seuls les événements de sortie de file (terminée/remise en file/retirée), ou une
+    // entrée pour une tâche déjà repartie entre-temps, sont utiles dans l'historique.
+    const relevant = batch.filter((e) => !(ENTERING_EVENTS.has(e.event) && currentIds.has(e.id)));
+    if (relevant.length === 0) return;
+    for (const event of relevant) {
       events.unshift({ ...event, time: new Date(event.t).toLocaleTimeString("fr-FR") });
     }
     events.length = Math.min(events.length, EVENTS_WINDOW);
@@ -156,10 +158,13 @@
   }
 
   function renderTasks(tasks) {
-    document.getElementById("pending-count").textContent = tasks.pending.length;
-    document.getElementById("unacked-count").textContent = tasks.unacked.length;
-    fillRows("pending-body", tasks.pending, (t) => [t.task, t.args]);
-    fillRows("unacked-body", tasks.unacked, (t) => [t.task, t.args]);
+    const merged = [
+      ...tasks.unacked.map((t) => ({ ...t, statusLabel: "en cours" })),
+      ...tasks.pending.map((t) => ({ ...t, statusLabel: "en attente" })),
+    ];
+    currentIds = new Set(merged.map((t) => t.id));
+    document.getElementById("tasks-count").textContent = merged.length;
+    fillRows("tasks-body", merged, (t) => [t.task, t.args, t.statusLabel]);
   }
 
   async function tick() {
@@ -168,8 +173,8 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const { samples, events: batch, tasks } = await response.json();
       appendSamples(samples);
-      appendEvents(batch);
       renderTasks(tasks);
+      appendEvents(batch);
       document.getElementById("status").textContent = "";
     } catch (error) {
       document.getElementById("status").textContent = "Lecture impossible : " + error.message;

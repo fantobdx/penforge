@@ -99,6 +99,7 @@ http:
         replacement: "${1}://webgoat.lab.local/WebGoat/"
         permanent: false
 
+  services:
     juice:
       loadBalancer:
         servers:
