@@ -149,7 +149,8 @@ sans relancer le scan.
 ## Caido
 
 PenForge envoie chaque finding positif dans Caido, rattaché à une requête. Il crée aussi un scope
-`penforge-<domaine>` et une collection de replay pour chaque domaine.
+`penforge-<domaine>` et une collection de replay pour chaque domaine. Le mode navigation Playwright visite aussi les URLs les plus pertinentes du crawl katana
+(`PLAYWRIGHT_BROWSE_MAX_URLS`, défaut 200) à travers le proxy Caido : elles entrent dans l'historique avec leur réponse.
 
 Installer les workflows PenForge une fois :
 

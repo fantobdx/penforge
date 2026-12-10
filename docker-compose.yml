@@ -114,6 +114,7 @@ services:
       CAIDO_GRAPHQL_URL: ${CAIDO_GRAPHQL_URL:-}
       CAIDO_PAT: ${CAIDO_PAT:-}
       CAIDO_PROXY_URL: ${CAIDO_PROXY_URL:-}
+      PLAYWRIGHT_BROWSE_MAX_URLS: ${PLAYWRIGHT_BROWSE_MAX_URLS:-200}
       # vigolium server (optionnel, tourne sur l'hôte comme Caido) — cf. config.py.
       # Défaut explicite ici (pas juste ${VAR:-}) : une valeur vide écraserait le défaut
       # Python de config.py au lieu de le laisser s'appliquer.

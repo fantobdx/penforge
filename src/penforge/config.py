@@ -247,4 +247,6 @@ CAIDO_PAT = os.environ.get("CAIDO_PAT", "")
 # Proxy HTTP Caido (ex. http://172.18.0.1:8081) : route le trafic des navigations Playwright
 # (step playwright_browse). Vide = step non applicable.
 CAIDO_PROXY_URL = os.environ.get("CAIDO_PROXY_URL", "")
+# Nombre maximal d'URLs du crawl katana visitées par le navigateur via le proxy Caido (mode browse).
+PLAYWRIGHT_BROWSE_MAX_URLS = int(os.environ.get("PLAYWRIGHT_BROWSE_MAX_URLS", "200"))
 

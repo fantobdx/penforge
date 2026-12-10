@@ -18,7 +18,7 @@ STEP_DEPENDENCIES = {
     "whatweb": ("sploitctl_lookup", "metasploit", "wpscan", "joomscan",
                 "droopescan_drupal", "droopescan_silverstripe", "droopescan_moodle", "ai_triage"),
     "katana": ("ffuf", "trufflehog_web", "sqlmap", "open_redirect", "idor", "ssrf",
-               "domain_osint", "api_spec_scan", "webvulnscan", "caido_workflows"),
+               "domain_osint", "api_spec_scan", "webvulnscan", "caido_workflows", "playwright_browse"),
     # domain_osint fusionne les URLs Wayback à paramètre dans crawl-urls.txt (cf.
     # steps/domain_osint.py::_merge_wayback_into_crawl) : il doit tourner après katana (qui écrit
     # ce fichier via -o, l'écraserait sinon) et avant les étapes qui le lisent, pour qu'elles
