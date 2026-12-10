@@ -1,40 +1,29 @@
 import json
 import os
-import re
+import tempfile
 import time
+import zipfile
 
 import psycopg2
 import psycopg2.extras
 from flask import (
-    Blueprint, Response, abort, redirect, render_template, request, send_file, url_for,
+    Blueprint, Response, abort, after_this_request, redirect, render_template, request,
+    send_file, url_for,
 )
 
 from penforge import config
 from penforge.db.connection import resolve_report_path
 from penforge.db.scans import PRIORITY_CHOICES, set_scan_priority
+from penforge.pentest.runner import parse_targets
 from penforge.pentest.steps import STEP_FUNCS, excludable_steps
+from penforge.web import report_render
 from penforge.worker.scheduler import start_scan, resume_scan, rerun_step
 
 bp = Blueprint("scans", __name__)
 
-DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
-
 
 def _get_conn():
     return psycopg2.connect()
-
-
-def _parse_domains(text):
-    valid, invalid = [], []
-    for raw in text.splitlines():
-        line = raw.strip().lower()
-        if not line or line.startswith("#"):
-            continue
-        if DOMAIN_RE.match(line):
-            valid.append(line)
-        else:
-            invalid.append(line)
-    return list(dict.fromkeys(valid)), invalid
 
 
 @bp.route("/")
@@ -76,10 +65,10 @@ def create_jobs():
     if upload is not None and upload.filename:
         text += "\n" + upload.read().decode("utf-8", errors="replace")
 
-    domains, invalid = _parse_domains(text)
-    if invalid or not domains:
+    targets, invalid = parse_targets(text)
+    if invalid or not targets:
         return render_template(
-            "new.html", invalid=invalid, domains_text=text, no_domain=not domains,
+            "new.html", invalid=invalid, domains_text=text, no_target=not targets,
             steps=excludable_steps(), priority_choices=PRIORITY_CHOICES,
         ), 400
 
@@ -91,8 +80,8 @@ def create_jobs():
         priority = 5
     if priority not in PRIORITY_CHOICES:
         priority = 5
-    for domain in domains:
-        start_scan(domain, excluded_steps=excluded_steps, priority=priority)
+    for target in targets:
+        start_scan(target, excluded_steps=excluded_steps, priority=priority)
     return redirect(url_for("scans.index"))
 
 
@@ -104,7 +93,10 @@ def scan_detail(scan_id):
         if scan is None:
             abort(404)
         cur.execute(
-            "SELECT * FROM scan_steps WHERE scan_id = %s ORDER BY recorded_at", (scan_id,)
+            "SELECT * FROM ("
+            "  SELECT DISTINCT ON (step_id) * FROM scan_steps WHERE scan_id = %s ORDER BY step_id, id DESC"
+            ") latest ORDER BY recorded_at",
+            (scan_id,),
         )
         steps = cur.fetchall()
         cur.execute(
@@ -115,7 +107,12 @@ def scan_detail(scan_id):
     for step in steps:
         step["has_file"] = resolve_report_path(step["report_path"]) is not None
         step["rerunnable"] = step["step_id"] in STEP_FUNCS
+        if step["report_content"]:
+            step["report_kind"], step["report_content"] = report_render.classify_report(
+                step["report_path"], step["report_content"]
+            )
     resumable = scan["finished_at"] is None and not running
+    ai_report_step = next((s for s in steps if s["step_id"] == "ai_report"), None)
     from penforge.db import scans as _db_scans
     findings = _db_scans.get_findings(scan_id)
     findings_by_severity = {}
@@ -125,7 +122,8 @@ def scan_detail(scan_id):
         k: findings_by_severity[k] for k in _db_scans._SEVERITY_ORDER if k in findings_by_severity
     }
     return render_template("scan.html", scan=scan, steps=steps, running=running, resumable=resumable,
-                           priority_choices=PRIORITY_CHOICES, findings_by_severity=findings_by_severity)
+                           priority_choices=PRIORITY_CHOICES, findings_by_severity=findings_by_severity,
+                           ai_report_step=ai_report_step)
 
 
 @bp.route("/scan/<int:scan_id>/export")
@@ -145,6 +143,22 @@ def scan_export_md(scan_id):
         abort(404)
     body = render_template("scan_export.md", priority_choices=PRIORITY_CHOICES, **data)
     return Response(body, mimetype="text/markdown")
+
+
+@bp.route("/scan/<int:scan_id>/ai-report")
+def scan_ai_report(scan_id):
+    real = resolve_report_path(f"scans/{scan_id}/ai-report.html")
+    if real is None:
+        abort(404)
+    return send_file(real)
+
+
+@bp.route("/scan/<int:scan_id>/ai-report.md")
+def scan_ai_report_md(scan_id):
+    real = resolve_report_path(f"scans/{scan_id}/ai-report.md")
+    if real is None:
+        abort(404)
+    return send_file(real, mimetype="text/markdown")
 
 
 @bp.route("/scan/<int:scan_id>/priority", methods=["POST"])
@@ -295,3 +309,61 @@ def step_file(scan_id, step_id, subpath=""):
     if os.path.isfile(target):
         return send_file(target)
     abort(404)
+
+
+def _zip_to_tempfile(root_path, arc_prefix=""):
+    """Zippe root_path (fichier ou dossier) dans un fichier temporaire sous /tmp (jamais sous
+    /reports, monté en lecture seule côté web) et retourne son chemin."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    tmp.close()
+    with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_DEFLATED) as zf:
+        if os.path.isdir(root_path):
+            for dirpath, _dirnames, filenames in os.walk(root_path):
+                for name in filenames:
+                    full = os.path.join(dirpath, name)
+                    arcname = os.path.join(arc_prefix, os.path.relpath(full, root_path))
+                    zf.write(full, arcname)
+        else:
+            zf.write(root_path, arc_prefix or os.path.basename(root_path))
+    return tmp.name
+
+
+def _send_zip_and_cleanup(zip_path, download_name):
+    @after_this_request
+    def _cleanup(response):
+        try:
+            os.unlink(zip_path)
+        except OSError:
+            pass
+        return response
+
+    return send_file(zip_path, as_attachment=True, download_name=download_name)
+
+
+@bp.route("/scan/<int:scan_id>/step/<step_id>/download")
+@bp.route("/scan/<int:scan_id>/step/<step_id>/download/<path:subpath>")
+def step_download(scan_id, step_id, subpath=""):
+    step, base_real = _get_step_or_404(scan_id, step_id)
+    target = os.path.realpath(os.path.join(base_real, subpath)) if subpath else base_real
+    if os.path.commonpath([target, base_real]) != base_real:
+        abort(404)
+    if os.path.isfile(target):
+        return send_file(target, as_attachment=True)
+    if os.path.isdir(target):
+        zip_path = _zip_to_tempfile(target, arc_prefix=step_id)
+        return _send_zip_and_cleanup(zip_path, f"{step_id}-{scan_id}.zip")
+    abort(404)
+
+
+@bp.route("/scan/<int:scan_id>/download-all")
+def scan_download_all(scan_id):
+    with _get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT domain FROM scans WHERE id = %s", (scan_id,))
+        scan = cur.fetchone()
+    if scan is None:
+        abort(404)
+    real = resolve_report_path(f"scans/{scan_id}")
+    if real is None:
+        abort(404)
+    zip_path = _zip_to_tempfile(real)
+    return _send_zip_and_cleanup(zip_path, f"scan-{scan_id}-{scan['domain']}.zip")

@@ -5,6 +5,7 @@ from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 from flask import Blueprint, abort, redirect, render_template, request, url_for
 
+from penforge.osint.username import USERNAME_TOOLS
 from penforge.worker.tasks import run_osint
 
 bp = Blueprint("osint", __name__)
@@ -13,6 +14,30 @@ OSINT_ROOT = "/osint"
 _OSINT_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".webp", ".heic", ".heif", ".raw", ".cr2", ".nef", ".arw"}
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._\-]{1,100}$")
 _PHONE_RE = re.compile(r"^[\d\s+\-().]{4,30}$")
+_SITE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .+_-]{0,59}$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+
+
+def _split_list(raw):
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _parse_username_options(form):
+    tools = [t for t in form.getlist("tools") if t in USERNAME_TOOLS]
+    sites = _split_list(form.get("sherlock_sites", ""))
+    tags = _split_list(form.get("maigret_tags", ""))
+    if not tools:
+        return None, "Sélectionnez au moins un outil."
+    if any(not _SITE_RE.match(site) for site in sites):
+        return None, "Nom de site invalide (lettres, chiffres, espaces, . _ + - uniquement)."
+    if any(not _TAG_RE.match(tag) for tag in tags):
+        return None, "Tag invalide (lettres, chiffres, _ - uniquement)."
+    return {
+        "tools": tools,
+        "sherlock_nsfw": "sherlock_nsfw" in form,
+        "sherlock_sites": sites,
+        "maigret_tags": tags,
+    }, None
 
 from penforge.config import DOMAIN_RE as _DOMAIN_RE
 
@@ -55,8 +80,13 @@ def osint_submit():
     target = (request.form.get("target") or "").strip()
     if not target:
         return render_template("osint.html", error="Cible vide.", active_tab=target_type), 400
-    if target_type == "username" and not _USERNAME_RE.match(target):
-        return render_template("osint.html", error="Nom d'utilisateur invalide (alphanumérique, . _ - uniquement, 1-100 caractères).", active_tab=target_type), 400
+    options = None
+    if target_type == "username":
+        if not _USERNAME_RE.match(target):
+            return render_template("osint.html", error="Nom d'utilisateur invalide (alphanumérique, . _ - uniquement, 1-100 caractères).", active_tab=target_type), 400
+        options, error = _parse_username_options(request.form)
+        if error:
+            return render_template("osint.html", error=error, active_tab=target_type), 400
     if target_type == "phone" and not _PHONE_RE.match(target):
         return render_template("osint.html", error="Numéro de téléphone invalide.", active_tab=target_type), 400
     if target_type == "email" and "@" not in target:
@@ -64,7 +94,7 @@ def osint_submit():
     if target_type == "domain" and not _DOMAIN_RE.match(target):
         return render_template("osint.html", error="Nom de domaine invalide.", active_tab=target_type), 400
 
-    result = run_osint.delay(target_type, target, uid)
+    result = run_osint.delay(target_type, target, uid, options)
     return redirect(url_for("osint.osint_result", task_id=result.id))
 
 

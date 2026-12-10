@@ -3,8 +3,8 @@ import re
 import subprocess
 import threading
 
-_TIMEOUT_SHERLOCK = 120
-_TIMEOUT_MAIGRET = 180
+_TIMEOUT_SHERLOCK = 1800
+_TIMEOUT_MAIGRET = 3600  # doit rester inférieur à OSINT_TIMEOUT (limite Celery de la tâche)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mGKHF]")
 
 
@@ -17,50 +17,60 @@ def _run_capture(argv, timeout):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return ""
-    except subprocess.TimeoutExpired:
-        return f"(timeout après {timeout}s)\n"
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        return _strip_ansi(partial) + f"\n(timeout après {timeout}s, résultats partiels)\n"
     output = _strip_ansi(result.stdout)
     if result.stderr.strip():
         output += "\n--- stderr ---\n" + _strip_ansi(result.stderr)
     return output
 
 
-def run_username(username, outdir):
+USERNAME_TOOLS = ("sherlock", "maigret")
+
+
+def run_username(username, outdir, options):
     report = os.path.join(outdir, "username-report.txt")
 
-    sherlock_result = {}
-    maigret_result = {}
+    results = {}
 
     def _sherlock():
-        sherlock_result["out"] = _run_capture(
-            ["sherlock", username, "--timeout", "15", "--print-found", "--no-color", "--nsfw"],
-            _TIMEOUT_SHERLOCK,
-        )
+        argv = ["sherlock", username, "--timeout", "15", "--print-found", "--no-color"]
+        if options["sherlock_nsfw"]:
+            argv.append("--nsfw")
+        for site in options["sherlock_sites"]:
+            argv += ["--site", site]
+        results["sherlock"] = _run_capture(argv, _TIMEOUT_SHERLOCK)
 
     def _maigret():
         try:
             import maigret as _maigret  # noqa: F401
         except ImportError:
-            maigret_result["out"] = ""
+            results["maigret"] = ""
             return
-        maigret_result["out"] = _run_capture(
-            ["maigret", username, "--no-color", "--timeout", "15", "-a", "--html"],
-            _TIMEOUT_MAIGRET,
-        )
+        argv = ["maigret", username, "--no-color", "--timeout", "15"]
+        if options["maigret_tags"]:
+            argv += ["--tags", ",".join(options["maigret_tags"])]
+        else:
+            argv.append("-a")
+        argv.append("--html")
+        results["maigret"] = _run_capture(argv, _TIMEOUT_MAIGRET)
 
-    t1 = threading.Thread(target=_sherlock, daemon=True)
-    t2 = threading.Thread(target=_maigret, daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
+    runners = {"sherlock": _sherlock, "maigret": _maigret}
+    threads = [threading.Thread(target=runners[t], daemon=True) for t in options["tools"]]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
     sep = "=" * 52
     parts = []
-    sherlock_out = sherlock_result.get("out", "")
+    sherlock_out = results.get("sherlock", "")
     if sherlock_out:
         parts += [sep, "Sherlock (rapide, sites NSFW inclus)", sep, sherlock_out]
-    maigret_out = maigret_result.get("out", "")
+    maigret_out = results.get("maigret", "")
     if maigret_out:
         parts += [sep, "Maigret (approfondi, 3100+ sites)", sep, maigret_out]
     output = "\n".join(parts) if parts else "(aucun résultat)"

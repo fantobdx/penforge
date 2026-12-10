@@ -17,9 +17,12 @@ Priorité : {{ priority_choices[scan.priority] }}
 ### {{ sev|capitalize }} ({{ items|length }})
 
 {% for f in items %}
-- **{{ f.title }}** (étape : {{ f.step_id }})
+- **{{ f.title }}**{% if f.verification %} _[{{ {"candidate": "candidat IA", "confirmed": "confirmé IA", "rejected": "rejeté par vérification IA"}[f.verification] }}]_{% endif %}{% if f.confidence is not none and f.confidence < 100 %} _(confiance {{ f.confidence }}%)_{% endif %} (étape : {{ f.step_id }})
   {% if f.detail %}- Détail : {{ f.detail }}
+  {% endif %}{% if f.evidence %}- Preuve : {{ f.evidence }}
   {% endif %}{% if f.recommendation %}- Recommandation : {{ f.recommendation }}
+  {% endif %}{% for c in f.commands or [] %}- Commande ({{ c.label }}) : `{{ c.command }}`
+  {% endfor %}{% if f.screenshot_data %}- Preuve visuelle : ![Capture : {{ f.title }}]({{ f.screenshot_data }})
   {% endif %}
 {% endfor %}
 {% endfor %}

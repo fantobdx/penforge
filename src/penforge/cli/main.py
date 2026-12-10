@@ -130,3 +130,28 @@ def net_scan(cidr, udp, confirm_public):
     signal.signal(signal.SIGTERM, _handler)
 
     sys.exit(run_net_scan(cidr, udp=udp, confirm_public=confirm_public))
+
+
+@cli.command("caido-workflows")
+def caido_workflows():
+    """Installe dans Caido les workflows PenForge absents (passifs : secrets, en-têtes ; convert : JWT)."""
+    from penforge.pentest import caido
+
+    client = caido._get_client()
+    if client is None:
+        log_error("Caido non configuré (CAIDO_ENABLED, CAIDO_GRAPHQL_URL, CAIDO_PAT).")
+        sys.exit(1)
+    if not client.is_reachable():
+        log_error("Caido injoignable ou non authentifié.")
+        sys.exit(1)
+    created, updated, refused = client.ensure_workflows(caido.WORKFLOW_DEFINITIONS)
+    if created:
+        log_ok(f"Workflows Caido installés : {', '.join(created)}.")
+    if updated:
+        log_ok(f"Workflows Caido mis à jour : {', '.join(updated)}.")
+    if not created and not updated and not refused:
+        log_info("Tous les workflows PenForge sont déjà à jour dans Caido.")
+    for name, reason in refused:
+        log_error(f"workflow {name} refusé par Caido ({reason}) : vérifier les permissions du PAT.")
+    if refused:
+        sys.exit(1)

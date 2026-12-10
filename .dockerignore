@@ -1,0 +1,16 @@
+.git
+.venv
+.claude
+.env
+reports
+vuln-lab
+wapiti-endpoint
+db
+certs
+uv.lock
+pentest.py
+tasks.py
+**/__pycache__
+**/*.pyc
+playwright-browsers/chromium-*
+playwright-browsers/ffmpeg-*

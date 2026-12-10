@@ -3,9 +3,9 @@ import json
 import logging
 import os
 import re
-import socket as _socket
 import threading
 import time
+import urllib.request
 
 try:
     import docker as docker_sdk
@@ -16,6 +16,8 @@ import psycopg2
 import redis
 from flask import Blueprint, render_template, request
 
+from penforge.probes import collect_connections, collect_processes
+from penforge.web.mcp_client import call_tool
 from penforge.worker.app import app as _celery_app
 
 bp = Blueprint("system", __name__)
@@ -54,87 +56,34 @@ _proc_cache: list = []
 _proc_lock = threading.Lock()
 
 _prev_cumul: dict = {}
-_prev_tor_rotations: int = 0
+_prev_tor_rotations: int | None = None
+
+IDLE_AFTER_S = 30
+_last_seen = float("-inf")
+_active = threading.Event()
 
 _CONN_ORDER = {"ESTAB": 0, "SYN_SENT": 1, "CLOSE_WAIT": 2, "FIN_WAIT1": 3,
                "FIN_WAIT2": 4, "TIME_WAIT": 5, "LISTEN": 6}
-_TCP_STATES_HEX = {
-    "01": "ESTAB", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
-    "05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
-    "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING",
-}
 
-_PROBE_PY = (
-    "import os,socket,json\n"
-    "def h4(h):return socket.inet_ntop(socket.AF_INET,bytes.fromhex(h)[::-1])\n"
-    "def h6(h):\n"
-    " b=bytes.fromhex(h);b=b[0:4][::-1]+b[4:8][::-1]+b[8:12][::-1]+b[12:16][::-1]\n"
-    " ip=socket.inet_ntop(socket.AF_INET6,b);return ip[7:]if ip.startswith('::ffff:')else ip\n"
-    "ST={'01':'ESTAB','02':'SYN_SENT','03':'SYN_RECV','04':'FIN_WAIT1','05':'FIN_WAIT2',"
-    "'06':'TIME_WAIT','07':'CLOSE','08':'CLOSE_WAIT','09':'LAST_ACK','0A':'LISTEN','0B':'CLOSING'}\n"
-    "inodes={}\n"
-    "for pid in os.listdir('/proc'):\n"
-    " if not pid.isdigit():continue\n"
-    " try:\n"
-    "  comm=open(f'/proc/{pid}/comm').read().strip()\n"
-    "  for fd in os.listdir(f'/proc/{pid}/fd'):\n"
-    "   try:\n"
-    "    l=os.readlink(f'/proc/{pid}/fd/{fd}')\n"
-    "    if l.startswith('socket:['):inodes[l[8:-1]]=f'{comm}({pid})'\n"
-    "   except:pass\n"
-    " except:pass\n"
-    "rows=[];seen=set()\n"
-    "for path,v6 in[('/proc/net/tcp',False),('/proc/net/tcp6',True)]:\n"
-    " try:\n"
-    "  for line in open(path):\n"
-    "   p=line.split()\n"
-    "   if len(p)<10 or not p[0][0].isdigit():continue\n"
-    "   lh,lp=p[1].split(':');rh,rp=p[2].split(':')\n"
-    "   st=ST.get(p[3].upper(),p[3]);inode=p[9]\n"
-    "   la=h6(lh)if v6 else h4(lh);ra=h6(rh)if v6 else h4(rh)\n"
-    "   k=(st,f'{la}:{int(lp,16)}',f'{ra}:{int(rp,16)}')\n"
-    "   if k not in seen:seen.add(k);rows.append({'s':st,'l':k[1],'r':k[2],'p':inodes.get(inode,'')})\n"
-    " except:pass\n"
-    "print(json.dumps(rows))\n"
-)
 
-_INODE_SH = (
-    "for p in /proc/[0-9]*; do "
-    "  c=$(cat \"$p/comm\" 2>/dev/null)||continue; pid=\"${p##*/}\"; "
-    "  for f in \"$p/fd/\"*; do [ -L \"$f\" ]||continue; "
-    "    l=$(readlink \"$f\" 2>/dev/null)||continue; "
-    "    case \"$l\" in socket:\\[*) i=\"${l#socket:[}\"; printf '%s\\t%s(%s)\\n' \"${i%]}\" \"$c\" \"$pid\";; esac; "
-    "  done; "
-    "done 2>/dev/null"
-)
 
-_PROBE_PS_PY = (
-    "import os,json\n"
-    "def uid2name(uid):\n"
-    " try:\n"
-    "  for l in open('/etc/passwd'):\n"
-    "   p=l.split(':');\n"
-    "   if p[2]==uid:return p[0]\n"
-    " except:pass\n"
-    " return uid\n"
-    "procs=[]\n"
-    "for pid in os.listdir('/proc'):\n"
-    " if not pid.isdigit():continue\n"
-    " try:\n"
-    "  comm=open(f'/proc/{pid}/comm').read().strip()\n"
-    "  status={k.strip():v.strip() for line in open(f'/proc/{pid}/status') for k,v in [line.split(':',1)]}\n"
-    "  raw_cmd=open(f'/proc/{pid}/cmdline').read().replace('\\x00',' ').strip()\n"
-    "  cmd=(raw_cmd or comm)[:120]\n"
-    "  ppid=int(status.get('PPid','0'))\n"
-    "  uid=status.get('Uid','0 0 0 0').split()[1]\n"
-    "  rss=int(status.get('VmRSS','0 kB').split()[0])\n"
-    "  procs.append({'pid':int(pid),'ppid':ppid,'user':uid2name(uid),'rss':rss,'cmd':cmd})\n"
-    " except:pass\n"
-    "procs.sort(key=lambda p:p['pid'])\n"
-    "print(json.dumps(procs))\n"
-)
+def _touch():
+    global _last_seen
+    _last_seen = time.monotonic()
+    _active.set()
 
-_PROBE_PS_SH = "ps -eo pid,ppid,user,rss,args --no-headers 2>/dev/null | head -200"
+
+def _wait_if_idle():
+    """Met la boucle en veille tant qu'aucune page de supervision n'a été consultée depuis IDLE_AFTER_S.
+    Retourne True si la boucle a dormi (ses données précédentes ne sont plus à jour)."""
+    slept = False
+    while time.monotonic() - _last_seen > IDLE_AFTER_S:
+        _active.clear()
+        if time.monotonic() - _last_seen <= IDLE_AFTER_S:
+            break
+        slept = True
+        _active.wait()
+    return slept
 
 
 def _get_conn():
@@ -175,7 +124,7 @@ def _take_server_metrics():
     try:
         val = _redis_client.get("penforge:tor_rotations")
         total = int(val) if val else 0
-        rotations_delta = max(0, total - _prev_tor_rotations)
+        rotations_delta = 0 if _prev_tor_rotations is None else max(0, total - _prev_tor_rotations)
         _prev_tor_rotations = total
     except Exception:
         pass
@@ -191,21 +140,21 @@ def _take_server_metrics():
 def _diff_events(before_pending, before_unacked, pending, unacked, now):
     found = []
 
-    def add(label, info):
-        found.append({"t": now, "event": label, "task": info["task"], "args": info["args"]})
+    def add(label, tid, info):
+        found.append({"t": now, "event": label, "task": info["task"], "args": info["args"], "id": tid})
 
     for tid, info in pending.items():
         if tid not in before_pending and tid not in before_unacked:
-            add("en file", info)
+            add("en file", tid, info)
     for tid, info in unacked.items():
         if tid not in before_unacked:
-            add("prise par un worker", info)
+            add("prise par un worker", tid, info)
     for tid, info in before_unacked.items():
         if tid not in unacked:
-            add("remise en file" if tid in pending else "acquittée", info)
+            add("remise en file" if tid in pending else "acquittée", tid, info)
     for tid, info in before_pending.items():
         if tid not in pending and tid not in unacked:
-            add("retirée de la file", info)
+            add("retirée de la file", tid, info)
     return found
 
 
@@ -232,6 +181,43 @@ def _calc_mem_mb(stats):
         return round(max(0, usage - cache) / 1024 / 1024, 1)
     except (KeyError, TypeError):
         return 0.0
+
+
+_CLOUDFLARED_URL = "http://cloudflared:2000"
+# Compteurs Prometheus (cf. /metrics) utiles pour surveiller le tunnel OOB sans tout afficher.
+_CLOUDFLARED_COUNTERS = (
+    "cloudflared_tcp_active_sessions",
+    "cloudflared_icmp_total_requests",
+    "cloudflared_icmp_total_replies",
+    "cloudflared_proxy_connect_streams_errors",
+    "cloudflared_config_local_config_pushes_errors",
+)
+
+
+def _cloudflared_status():
+    """État du tunnel OOB (wapiti-endpoint via cloudflared) utilisé par les steps wapiti et ssrf.
+    /ready donne les connexions actives, /metrics (texte Prometheus) quelques compteurs clés."""
+    try:
+        with urllib.request.urlopen(f"{_CLOUDFLARED_URL}/ready", timeout=3) as resp:
+            ready = json.loads(resp.read())
+    except Exception:
+        return {"up": False}
+    counters = {}
+    try:
+        with urllib.request.urlopen(f"{_CLOUDFLARED_URL}/metrics", timeout=3) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+        for name in _CLOUDFLARED_COUNTERS:
+            m = re.search(rf"^{name}\s+([\d.]+)", text, re.MULTILINE)
+            if m:
+                counters[name] = float(m.group(1))
+    except Exception:
+        pass
+    return {
+        "up": True,
+        "ready_connections": ready.get("readyConnections", 0),
+        "connector_id": ready.get("connectorId", ""),
+        "counters": counters,
+    }
 
 
 def _disk_usage():
@@ -279,101 +265,47 @@ def _calc_net(stats):
     return rx, tx
 
 
-def _parse_proc_tcp(raw, inodes):
-    rows = []
-    seen: set = set()
-    for line in raw.splitlines():
-        parts = line.split()
-        if len(parts) < 10 or not parts[0][0].isdigit():
-            continue
-        lh, lp = parts[1].split(":")
-        rh, rp = parts[2].split(":")
-        state = _TCP_STATES_HEX.get(parts[3].upper(), parts[3])
-        inode = parts[9]
-        try:
-            if len(lh) == 8:
-                la = _socket.inet_ntop(_socket.AF_INET, bytes.fromhex(lh)[::-1])
-                ra = _socket.inet_ntop(_socket.AF_INET, bytes.fromhex(rh)[::-1])
-            else:
-                lb = bytes.fromhex(lh)
-                lb = lb[0:4][::-1] + lb[4:8][::-1] + lb[8:12][::-1] + lb[12:16][::-1]
-                la = _socket.inet_ntop(_socket.AF_INET6, lb)
-                if la.startswith("::ffff:"): la = la[7:]
-                rb = bytes.fromhex(rh)
-                rb = rb[0:4][::-1] + rb[4:8][::-1] + rb[8:12][::-1] + rb[12:16][::-1]
-                ra = _socket.inet_ntop(_socket.AF_INET6, rb)
-                if ra.startswith("::ffff:"): ra = ra[7:]
-            k = (state, f"{la}:{int(lp, 16)}", f"{ra}:{int(rp, 16)}")
-            if k not in seen:
-                seen.add(k)
-                rows.append({"state": state, "local": k[1], "remote": k[2], "proc": inodes.get(inode, "")})
-        except Exception:
-            pass
-    return rows
+def _exec_in(container):
+    def run(argv):
+        r = container.exec_run(argv, demux=False, user="root")
+        return r.exit_code, r.output
+    return run
 
 
-def _collect_container(container):
+def _short_name(container):
     name = re.sub(r"^(penforge|lab)-", "", container.name)
-    name = re.sub(r"-\d+$", "", name)
-    try:
-        r = container.exec_run(["python3", "-c", _PROBE_PY], demux=False, user="root")
-        if r.exit_code == 0 and r.output:
-            conns = json.loads(r.output.decode("utf-8", errors="replace").strip())
-            return [{"container": name, "state": c["s"], "local": c["l"],
-                     "remote": c["r"], "proc": c["p"]} for c in conns]
-    except Exception:
-        pass
-    try:
-        raw_r = container.exec_run(
-            ["sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"],
-            demux=False, user="root")
-        inode_r = container.exec_run(["sh", "-c", _INODE_SH], demux=False, user="root")
-        inodes = {}
-        if inode_r.output:
-            for line in inode_r.output.decode("utf-8", errors="replace").splitlines():
-                parts = line.split("\t", 1)
-                if len(parts) == 2:
-                    inodes[parts[0].strip()] = parts[1].strip()
-        raw = raw_r.output.decode("utf-8", errors="replace") if raw_r.output else ""
-        return [{"container": name, **r} for r in _parse_proc_tcp(raw, inodes)]
-    except Exception:
-        pass
-    return []
+    return re.sub(r"-\d+$", "", name)
 
 
-def _collect_procs(container):
-    name = re.sub(r"^(penforge|lab)-", "", container.name)
-    name = re.sub(r"-\d+$", "", name)
+def _is_worker(container):
+    return container.labels.get("com.docker.compose.service") == "pentest"
+
+
+def _worker_probe(tool):
     try:
-        r = container.exec_run(["python3", "-c", _PROBE_PS_PY], demux=False, user="root")
-        if r.exit_code == 0 and r.output:
-            procs = json.loads(r.output.decode("utf-8", errors="replace").strip())
-            return [{"container": name, **p} for p in procs]
+        return call_tool(tool)
     except Exception:
-        pass
-    try:
-        r = container.exec_run(["sh", "-c", _PROBE_PS_SH], demux=False, user="root")
-        if r.exit_code == 0 and r.output:
-            procs = []
-            for line in r.output.decode("utf-8", errors="replace").splitlines():
-                parts = line.split(None, 4)
-                if len(parts) >= 4:
-                    procs.append({
-                        "pid": int(parts[0]) if parts[0].isdigit() else 0,
-                        "ppid": int(parts[1]) if parts[1].isdigit() else 0,
-                        "user": parts[2],
-                        "rss": int(parts[3]) if parts[3].isdigit() else 0,
-                        "cmd": parts[4] if len(parts) > 4 else "",
-                    })
-            return [{"container": name, **p} for p in procs]
-    except Exception:
-        pass
-    return []
+        log.exception("Échec de la sonde MCP %s", tool)
+        return []
+
+
+def _container_connections(container):
+    rows = _worker_probe("probe_connections") if _is_worker(container) else collect_connections(_exec_in(container))
+    return [{"container": _short_name(container), **r} for r in rows]
+
+
+def _container_processes(container):
+    rows = _worker_probe("probe_processes") if _is_worker(container) else collect_processes(_exec_in(container))
+    return [{"container": _short_name(container), **r} for r in rows]
 
 
 def _sample_loop():
+    global _prev_tor_rotations
     before_pending, before_unacked = {}, {}
     while True:
+        if _wait_if_idle():
+            before_pending, before_unacked = {}, {}
+            _prev_tor_rotations = None
         try:
             pending, unacked = _read_queue()
             now = int(time.time() * 1000)
@@ -393,6 +325,8 @@ def _sample_loop():
 def _docker_sample_loop():
     client = None
     while True:
+        if _wait_if_idle():
+            _prev_cumul.clear()
         try:
             if docker_sdk is None:
                 time.sleep(DOCKER_INTERVAL_S)
@@ -440,6 +374,7 @@ def _docker_sample_loop():
 
 def _conn_refresh_loop():
     while True:
+        _wait_if_idle()
         try:
             if docker_sdk is None:
                 time.sleep(5)
@@ -447,7 +382,7 @@ def _conn_refresh_loop():
             client = docker_sdk.from_env()
             all_conns = []
             for c in client.containers.list():
-                all_conns.extend(_collect_container(c))
+                all_conns.extend(_container_connections(c))
             all_conns.sort(key=lambda c: (c["container"], _CONN_ORDER.get(c["state"], 9), c["remote"]))
             with _conn_containers_lock:
                 _conn_containers[:] = all_conns[:500]
@@ -458,6 +393,7 @@ def _conn_refresh_loop():
 
 def _proc_refresh_loop():
     while True:
+        _wait_if_idle()
         try:
             if docker_sdk is None:
                 time.sleep(10)
@@ -465,7 +401,7 @@ def _proc_refresh_loop():
             client = docker_sdk.from_env()
             all_procs = []
             for c in client.containers.list():
-                all_procs.extend(_collect_procs(c))
+                all_procs.extend(_container_processes(c))
             with _proc_lock:
                 _proc_cache[:] = all_procs
         except Exception:
@@ -482,23 +418,33 @@ def start_background_threads():
 
 @bp.route("/system")
 def system():
+    _touch()
     return render_template("system.html")
 
 
 @bp.route("/system/connections")
 def system_connections():
+    _touch()
     with _conn_containers_lock:
         return {"connections": list(_conn_containers)}
 
 
 @bp.route("/system/processes")
 def system_processes():
+    _touch()
     with _proc_lock:
         return {"processes": list(_proc_cache)}
 
 
+@bp.route("/system/cloudflared")
+def system_cloudflared():
+    _touch()
+    return _cloudflared_status()
+
+
 @bp.route("/system/metrics")
 def system_metrics():
+    _touch()
     since = request.args.get("since", "0")
     since = int(since) if since.isdigit() else 0
     with _docker_lock:
@@ -527,11 +473,13 @@ def stats_counters():
 
 @bp.route("/queues")
 def queues():
+    _touch()
     return render_template("queues.html")
 
 
 @bp.route("/queues/metrics")
 def queues_metrics():
+    _touch()
     since = request.args.get("since", "0")
     since = int(since) if since.isdigit() else 0
     with _samples_lock:

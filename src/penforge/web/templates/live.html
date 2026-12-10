@@ -8,6 +8,7 @@
   <button class="step-btn active" data-step="">Tous</button>
 </div>
 
+<p id="last-activity" class="note"></p>
 <div id="log"></div>
 
 <style>
@@ -16,13 +17,25 @@
 </style>
 <script>
 const SCAN_ID = {{ scan.id }};
-const logEl = document.getElementById('log');
-const bar   = document.getElementById('step-bar');
+const logEl  = document.getElementById('log');
+const bar    = document.getElementById('step-bar');
+const lastActivityEl = document.getElementById('last-activity');
 
 let currentStep  = new URLSearchParams(location.search).get('step') || '';
 let source       = null;
 let knownSteps   = new Set(['']);
 let scanFinished = {{ 'true' if scan.finished_at else 'false' }};
+let lastActivityAt = null;
+
+function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+function updateLastActivity() {
+  if (scanFinished) { lastActivityEl.textContent = ''; return; }
+  if (lastActivityAt === null) { lastActivityEl.textContent = 'En attente des premières lignes…'; return; }
+  const secs = Math.floor((Date.now() - lastActivityAt) / 1000);
+  lastActivityEl.textContent = `Dernière activité : il y a ${secs}s`;
+}
+setInterval(updateLastActivity, 1000);
 
 function setActive(step) {
   bar.querySelectorAll('.step-btn').forEach(b => b.classList.toggle('active', b.dataset.step === step));
@@ -31,13 +44,19 @@ function setActive(step) {
 function connect(step) {
   if (source) { source.close(); source = null; }
   logEl.textContent = '';
+  lastActivityAt = null;
+  updateLastActivity();
   currentStep = step;
   setActive(step);
   const url = `/scan/${SCAN_ID}/logs` + (step ? `?step=${encodeURIComponent(step)}` : '');
   source = new EventSource(url);
   source.onmessage = e => {
     const atBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-    logEl.textContent += JSON.parse(e.data) + '\n';
+    const now = new Date();
+    const stamp = `[${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}]`;
+    logEl.textContent += stamp + ' ' + JSON.parse(e.data) + '\n';
+    lastActivityAt = Date.now();
+    updateLastActivity();
     if (atBottom) logEl.scrollTop = logEl.scrollHeight;
   };
   source.addEventListener('end', () => { source.close(); source = null; scanFinished = true; });

@@ -40,6 +40,17 @@
   <p class="note">Recherche le nom d'utilisateur sur 3 100+ plateformes en parallèle (Sherlock + Maigret).</p>
   <form method="post" action="/osint/submit">
     <input type="hidden" name="target_type" value="username">
+    <fieldset>
+      <legend>Sherlock</legend>
+      <label style="display: block;"><input type="checkbox" name="tools" value="sherlock" checked> Lancer Sherlock</label>
+      <label style="display: block;"><input type="checkbox" name="sherlock_nsfw" value="1" checked> Inclure les sites NSFW</label>
+      <label style="display: block;">Sites précis <input type="text" name="sherlock_sites" placeholder="GitHub, Reddit" maxlength="500"> <small>(optionnel, séparés par des virgules : vide = tous les sites)</small></label>
+    </fieldset>
+    <fieldset>
+      <legend>Maigret</legend>
+      <label style="display: block;"><input type="checkbox" name="tools" value="maigret" checked> Lancer Maigret</label>
+      <label style="display: block;">Tags <input type="text" name="maigret_tags" placeholder="social, forum" maxlength="300"> <small>(optionnel, séparés par des virgules : vide = tous les sites)</small></label>
+    </fieldset>
     <div class="osint-row">
       <input type="text" name="target" placeholder="johndoe" required maxlength="100" pattern="[a-zA-Z0-9._\-]+" title="Alphanumérique, . _ - uniquement">
       <button type="submit">Investiguer</button>
