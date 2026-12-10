@@ -35,15 +35,28 @@
 {% for sev, items in findings_by_severity.items() %}
 <h3><span class="sev sev-{{ sev }}">{{ sev|capitalize }}</span> — {{ items|length }} finding{{ 's' if items|length != 1 }}</h3>
 <table>
-  <thead><tr><th>Titre</th><th>Étape</th><th>Détail</th><th>Recommandation</th></tr></thead>
+  <thead><tr><th>Titre</th><th>Étape</th><th>Détail</th><th>Preuve</th><th>Recommandation</th><th>Commandes</th></tr></thead>
   <tbody>
     {% for f in items %}
     <tr>
-      <td>{{ f.title }}</td>
+      <td>
+        {{ f.title }}
+        {% if f.verification %}<br><span class="verif verif-{{ f.verification }}">{{ {"candidate": "candidat IA", "confirmed": "confirmé IA", "rejected": "rejeté par vérification IA", "inconclusive": "vérification IA non concluante"}[f.verification] }}</span>{% endif %}
+        {% if f.confidence is not none and f.confidence < 100 %}<br><span class="verif">confiance {{ f.confidence }}%</span>{% endif %}
+      </td>
       <td>{{ f.step_id }}</td>
-      <td>{{ f.detail or "-" }}</td>
+      <td style="white-space: pre-line;">{{ f.detail or "-" }}</td>
+      <td style="white-space: pre-line;">{{ f.evidence or "-" }}</td>
       <td>{{ f.recommendation or "-" }}</td>
+      <td>
+        {% if f.commands %}
+          {% for c in f.commands %}<code>{{ c.command }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}
+        {% else %}-{% endif %}
+      </td>
     </tr>
+    {% if f.screenshot_data %}
+    <tr><td colspan="6"><img src="{{ f.screenshot_data }}" alt="Capture : {{ f.title }}" style="max-width:100%;border:1px solid #ccc"></td></tr>
+    {% endif %}
     {% endfor %}
   </tbody>
 </table>

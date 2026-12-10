@@ -1,26 +1,31 @@
+import base64
+import os
+
 import psycopg2.extras
 
+from penforge import config
 from penforge.db.connection import _cursor, _read_report_content
+from penforge.db import steps as _db_steps
 
 
 PRIORITY_CHOICES = {1: "Urgente", 3: "Haute", 5: "Normale", 7: "Basse", 9: "Arrière-plan"}
 _VALID_PRIORITIES = frozenset(PRIORITY_CHOICES)
 
 
-def start_scan(domain, excluded=None, priority=5):
-    """Insère un nouveau scan. excluded : liste de (step_id, label) enregistrés SKIP d'emblée."""
+def start_scan(domain, target_url=None, excluded=None, priority=5):
+    """Insère un nouveau scan. target_url : URL de la cible si elle a un chemin (None pour un domaine).
+    excluded : liste de (step_id, label) enregistrés SKIP d'emblée."""
     if priority not in _VALID_PRIORITIES:
         priority = 5
     with _cursor() as cur:
-        cur.execute("INSERT INTO scans (domain, priority) VALUES (%s, %s) RETURNING id", (domain, priority))
+        cur.execute(
+            "INSERT INTO scans (domain, target_url, priority) VALUES (%s, %s, %s) RETURNING id",
+            (domain, target_url, priority),
+        )
         scan_id = cur.fetchone()[0]
-        for step_id, label in excluded or []:
-            cur.execute(
-                "INSERT INTO scan_steps (scan_id, step_id, label, status, note) "
-                "VALUES (%s, %s, %s, 'SKIP', 'exclu avant le lancement du scan')",
-                (scan_id, step_id, label),
-            )
-        return scan_id
+    for step_id, label in excluded or []:
+        _db_steps.mark_step_skipped(scan_id, step_id, label, "exclu avant le lancement du scan")
+    return scan_id
 
 
 def finish_scan(scan_id, ok, fail, skip):
@@ -147,7 +152,7 @@ def refresh_finished_counts(scan_id):
         )
 
 
-def get_findings(scan_id, step_id=None, severity=None):
+def get_findings(scan_id, step_id=None, severity=None, min_confidence=None):
     with _cursor() as cur:
         conditions = ["scan_id = %s"]
         params = [scan_id]
@@ -157,13 +162,48 @@ def get_findings(scan_id, step_id=None, severity=None):
         if severity is not None:
             conditions.append("severity = %s")
             params.append(severity)
+        if min_confidence is not None:
+            conditions.append("confidence >= %s")
+            params.append(min_confidence)
         cur.execute(
-            "SELECT step_id, severity, title, detail, recommendation "
+            "SELECT id, step_id, severity, title, detail, recommendation, commands, confidence, screenshot, "
+            "verification, evidence "
             f"FROM findings WHERE {' AND '.join(conditions)} ORDER BY id",
             params,
         )
         cols = [d[0] for d in cur.description]
         return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def get_target_profile(scan_id):
+    with _cursor() as cur:
+        cur.execute("SELECT target_profile FROM scans WHERE id = %s", (scan_id,))
+        row = cur.fetchone()
+    return row[0] if row else {}
+
+
+def merge_target_profile(scan_id, profile):
+    """Fusion superficielle côté SQL (atomique) : évite une race entre étapes qui tournent en
+    parallèle dans la même vague et écrivent sur des clés différentes (ex. whatweb vs nmap)."""
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE scans SET target_profile = target_profile || %s::jsonb WHERE id = %s",
+            (psycopg2.extras.Json(profile), scan_id),
+        )
+
+
+def scan_exists(scan_id):
+    """Faux pour une tâche orpheline (scan supprimé alors que la tâche attendait dans la file Celery)."""
+    with _cursor() as cur:
+        cur.execute("SELECT 1 FROM scans WHERE id = %s", (scan_id,))
+        return cur.fetchone() is not None
+
+
+def get_scan_target_url(scan_id):
+    with _cursor() as cur:
+        cur.execute("SELECT target_url FROM scans WHERE id = %s", (scan_id,))
+        row = cur.fetchone()
+    return row[0] if row else None
 
 
 def get_scan_priority(scan_id):
@@ -184,6 +224,17 @@ def set_scan_priority(scan_id, priority):
 _SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
 
 
+def _screenshot_data_uri(scan_id, rel_path):
+    """Image de preuve encodée en data URI : le rapport reste un fichier unique, lisible hors serveur."""
+    if not rel_path:
+        return None
+    path = os.path.join(config.SCANS_ROOT, str(scan_id), rel_path)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as fh:
+        return "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
+
+
 def get_scan_report_data(scan_id):
     """Scan + étapes + findings groupés par sévérité, pour les rapports (export web et CLI
     `penforge report`, qui rendent le même template Jinja à partir de ces mêmes données).
@@ -195,26 +246,91 @@ def get_scan_report_data(scan_id):
             return None
         scan = dict(zip([d[0] for d in cur.description], row))
         cur.execute(
-            "SELECT step_id, label, status, note FROM scan_steps WHERE scan_id = %s ORDER BY recorded_at",
+            "SELECT step_id, label, status, note FROM ("
+            "  SELECT DISTINCT ON (step_id) * FROM scan_steps WHERE scan_id = %s ORDER BY step_id, id DESC"
+            ") latest ORDER BY recorded_at",
             (scan_id,),
         )
         steps = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
     findings_by_severity = {}
     for f in get_findings(scan_id):
+        f["screenshot_data"] = _screenshot_data_uri(scan_id, f["screenshot"])
         findings_by_severity.setdefault(f["severity"], []).append(f)
     findings_by_severity = {k: findings_by_severity[k] for k in _SEVERITY_ORDER if k in findings_by_severity}
     return {"scan": scan, "steps": steps, "findings_by_severity": findings_by_severity}
 
 
 def insert_findings(scan_id, findings):
+    """Insère les findings et retourne leurs id, dans le même ordre, pour que l'appelant puisse
+    ensuite enrichir leurs commandes (cf. pentest.chaining)."""
     if not findings:
-        return
+        return []
     with _cursor() as cur:
-        psycopg2.extras.execute_values(
+        rows = psycopg2.extras.execute_values(
             cur,
-            "INSERT INTO findings (scan_id, step_id, severity, title, detail, recommendation) VALUES %s",
+            "INSERT INTO findings (scan_id, step_id, severity, title, detail, recommendation, commands, confidence, "
+            "verification, evidence, screenshot) VALUES %s RETURNING id",
             [
-                (scan_id, f["step_id"], f["severity"], f["title"], f.get("detail"), f.get("recommendation"))
+                (scan_id, f["step_id"], f["severity"], f["title"], f.get("detail"), f.get("recommendation"),
+                 psycopg2.extras.Json(f.get("commands") or []), f.get("confidence", 100),
+                 f.get("verification"), f.get("evidence"), f.get("screenshot"))
                 for f in findings
             ],
+            fetch=True,
+        )
+        return [r[0] for r in rows]
+
+
+def get_candidates(scan_id, limit):
+    """Findings IA en attente de vérification active (cf. pentest/steps/ai_investigate.py)."""
+    with _cursor() as cur:
+        cur.execute(
+            "SELECT id, severity, title, detail, evidence FROM findings "
+            "WHERE scan_id = %s AND verification = 'candidate' ORDER BY id LIMIT %s",
+            (scan_id, limit),
+        )
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def set_verification(finding_id, verification, evidence):
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE findings SET verification = %s, evidence = %s WHERE id = %s",
+            (verification, evidence, finding_id),
+        )
+
+
+def downgrade_finding(finding_id, severity, confidence, extra_detail):
+    """Corrige un finding déjà inséré quand une source plus fiable le contredit après coup
+    (ex. a2sv ↔ sslscan/sslyze sur CRIME/Anonymous Cipher, cf. pentest.runner._correlate_ssl_findings).
+    Le detail d'origine est conservé, la correction est ajoutée à la suite."""
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE findings SET severity = %s, confidence = %s, "
+            "detail = coalesce(detail, '') || %s WHERE id = %s",
+            (severity, confidence, extra_detail, finding_id),
+        )
+
+
+def annotate_finding(finding_id, extra_detail):
+    """Ajoute une note au detail d'un finding déjà inséré, sans toucher à severity/confidence/
+    verification (cf. downgrade_finding pour une correction qui change ces valeurs). Utilisé quand
+    ai_active_verify ne peut pas trancher un candidat parce que la requête de vérification elle-même
+    a été bloquée par un WAF/anti-bot, pour distinguer ce cas d'un "inconclusive" par manque de preuve."""
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE findings SET detail = coalesce(detail, '') || %s WHERE id = %s",
+            (extra_detail, finding_id),
+        )
+
+
+def append_finding_commands(finding_id, commands):
+    """Ajoute des commandes supplémentaires à un finding déjà inséré (cf. pentest.chaining)."""
+    if not commands:
+        return
+    with _cursor() as cur:
+        cur.execute(
+            "UPDATE findings SET commands = coalesce(commands, '[]'::jsonb) || %s::jsonb WHERE id = %s",
+            (psycopg2.extras.Json(commands), finding_id),
         )

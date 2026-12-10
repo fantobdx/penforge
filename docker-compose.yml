@@ -7,11 +7,13 @@
 #    ou : cd vuln-lab && ./lab.sh up
 #
 #  + infra OOB (wapiti-endpoint + cloudflared, pour les confirmations SSRF des steps wapiti/ssrf) :
-#    docker compose --profile oob up -d
-#    À démarrer pour la durée d'un engagement qui en a besoin, puis arrêter ensuite
-#    (docker compose --profile oob down) : cloudflared expose wapiti-endpoint sur Internet via un
-#    tunnel public tant qu'il tourne. Sans ce profil actif, les steps wapiti/ssrf se dégradent
-#    proprement (SSRF sauté), sans faire échouer le scan.
+#    Démarrage à la volée automatique : les steps ssrf/wapiti demandent au service web (qui a le
+#    socket Docker) de créer ces deux conteneurs quand ils en ont besoin (cf. web/oob_manager.py).
+#    Démarrage manuel toujours possible : docker compose --profile oob up -d
+#    cloudflared expose wapiti-endpoint sur Internet via un tunnel public tant qu'il tourne ; pour le
+#    stopper en fin d'engagement : docker compose --profile oob down (ou docker stop cloudflared
+#    wapiti-endpoint). Si le démarrage auto échoue, les steps wapiti/ssrf se dégradent proprement
+#    (SSRF sauté), sans faire échouer le scan.
 # ============================================================================
 
 networks:
@@ -111,6 +113,7 @@ services:
       CAIDO_ENABLED: ${CAIDO_ENABLED:-}
       CAIDO_GRAPHQL_URL: ${CAIDO_GRAPHQL_URL:-}
       CAIDO_PAT: ${CAIDO_PAT:-}
+      CAIDO_PROXY_URL: ${CAIDO_PROXY_URL:-}
       # vigolium server (optionnel, tourne sur l'hôte comme Caido) — cf. config.py.
       # Défaut explicite ici (pas juste ${VAR:-}) : une valeur vide écraserait le défaut
       # Python de config.py au lieu de le laisser s'appliquer.
@@ -241,7 +244,12 @@ services:
       - pentest-reports:/reports:ro
       - osint-uploads:/osint
       - ./certs:/certs:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Socket Docker en lecture-ecriture : requis pour le demarrage a la volee de l'infra OOB
+      # (oob_manager cree wapiti-endpoint + cloudflared a la demande des steps ssrf/wapiti).
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Contexte de build de wapiti-endpoint : l'image est construite via son Dockerfile au premier
+      # demarrage auto de l'infra OOB.
+      - ./wapiti-endpoint:/app/wapiti-endpoint:ro
       - /sys/fs/cgroup:/host/cgroup:ro
 
   # ── Lab vulnérable (profile : lab) ────────────────────────────────────────

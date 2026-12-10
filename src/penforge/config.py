@@ -6,14 +6,24 @@ DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
 # Binaires et wordlists
 XSSZYPHERON_BIN = os.environ.get("XSSZYPHERON_BIN", "/src/XSSZypheron/XSSZypheron")
 A2SV_BIN = os.environ.get("A2SV_BIN", "/src/a2sv/a2sv.py")
-FFUF_WORDLIST = os.environ.get("FFUF_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/url-params_from-top-55-most-popular-apps.txt")
-FFUF_DIR_WORDLIST = os.environ.get("FFUF_DIR_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/common_directories.txt")
+FFUF_WORDLIST = os.environ.get("FFUF_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt")
+FFUF_DIR_WORDLIST = os.environ.get("FFUF_DIR_WORDLIST", "/usr/share/seclists/Discovery/Web-Content/common.txt")
 FFUF_THREADS = int(os.environ.get("FFUF_THREADS", "10"))
 FFUF_RATE = int(os.environ.get("FFUF_RATE", "20"))
 WP_BRUTEFORCE_WORDLIST = os.environ.get(
     "WP_BRUTEFORCE_WORDLIST",
-    "/usr/share/seclists/Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt",
+    "/usr/share/seclists/Passwords/Common-Credentials/500-worst-passwords.txt",
 )
+# service_bruteforce : brute-force d'identifiants sur les services réseau exposés détectés par nmap.
+# Listes combinées user:password de SecLists (format -C de hydra), ciblées sur les identifiants par
+# défaut/faibles réellement observés dans la nature plutôt qu'une wordlist massive type rockyou :
+# haut rendement, lancement rapide, bruit limité (-f stoppe au premier succès). Service absent de
+# ce mapping = pas de brute-force pour ce service.
+SERVICE_BRUTEFORCE_COMBOS = {
+    "ssh":   os.environ.get("SSH_BRUTEFORCE_COMBOS",   "/usr/share/seclists/Passwords/Default-Credentials/ssh-betterdefaultpasslist.txt"),
+    "ftp":   os.environ.get("FTP_BRUTEFORCE_COMBOS",   "/usr/share/seclists/Passwords/Default-Credentials/ftp-betterdefaultpasslist.txt"),
+    "mysql": os.environ.get("MYSQL_BRUTEFORCE_COMBOS", "/usr/share/seclists/Passwords/Default-Credentials/mysql-betterdefaultpasslist.txt"),
+}
 NUCLEI_TEMPLATES_DIR = os.environ.get("NUCLEI_TEMPLATES_DIR", "/opt/nuclei-templates")
 
 # Limites de crawl
@@ -30,6 +40,14 @@ DIRSEARCH_MAX_TARGETS = int(os.environ.get("DIRSEARCH_MAX_TARGETS", "5"))
 # ci-dessus, et parallélisation (cf. steps/nikto.py) pour ne pas cumuler les --maxtime en série.
 NIKTO_MAX_TARGETS = int(os.environ.get("NIKTO_MAX_TARGETS", "5"))
 NIKTO_CONCURRENCY = int(os.environ.get("NIKTO_CONCURRENCY", "5"))
+# dirb (ffuf) : même traitement que nikto. La récursion ffuf (-recursion) empile des branches de
+# fuzzing sans fin sur un gros wordlist ; -maxtime borne chaque run et -maxtime-job chaque branche
+# de récursion. Plafond de cibles + parallélisation (cf. steps/dirb.py) pour que l'étape entière
+# reste ~DIRB_MAXTIME au lieu de consommer tout le STEP_TIMEOUT.
+DIRB_MAX_TARGETS = int(os.environ.get("DIRB_MAX_TARGETS", "5"))
+DIRB_CONCURRENCY = int(os.environ.get("DIRB_CONCURRENCY", "5"))
+DIRB_MAXTIME = int(os.environ.get("DIRB_MAXTIME", "600"))
+DIRB_MAXTIME_JOB = int(os.environ.get("DIRB_MAXTIME_JOB", "180"))
 # backup_scan sondait chaque (chemin x schéma) en séquence (~360 probes curl) : parallélisé avec le
 # même ordre de grandeur de workers que nuclei.py (steps/nuclei.py::_targets()).
 BACKUP_SCAN_CONCURRENCY = int(os.environ.get("BACKUP_SCAN_CONCURRENCY", "20"))
@@ -128,6 +146,10 @@ WEBVULNSCAN_STEP_TIMEOUT = int(os.environ.get("WEBVULNSCAN_STEP_TIMEOUT", "5400"
 # de test, un seul schéma http/https scanné — cf. steps/wapiti.py::http_redirects_to_https) malgré
 # son --max-scan-time interne de 1800s, qui n'est pas toujours respecté strictement par l'outil.
 WAPITI_STEP_TIMEOUT = int(os.environ.get("WAPITI_STEP_TIMEOUT", "4500"))
+# Workflows Caido actifs : un GET/OPTIONS/TRACE par workflow et par URL, puis attente de la fin des tâches.
+CAIDO_WORKFLOWS_STEP_TIMEOUT = int(os.environ.get("CAIDO_WORKFLOWS_STEP_TIMEOUT", "1800"))
+# Nombre maximal d'URLs du scan testées par les workflows actifs (les plus pertinentes d'abord).
+CAIDO_WORKFLOWS_MAX_URLS = int(os.environ.get("CAIDO_WORKFLOWS_MAX_URLS", "30"))
 # container_scan (Trivy) télécharge puis analyse jusqu'à CONTAINER_SCAN_MAX_IMAGES images : budget
 # dédié anticipé dès la conception (pas encore observé en conditions réelles, contrairement à
 # webvulnscan/wapiti ci-dessus), par prudence face au téléchargement d'images potentiellement
@@ -163,6 +185,16 @@ WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "")
 
 # Wapiti endpoint
 WAPITI_ENDPOINT_IP = os.environ.get("WAPITI_ENDPOINT_IP", "")
+# Démarrage à la volée de l'infra OOB (wapiti-endpoint + cloudflared). Le worker n'a pas le socket
+# Docker : il publie une demande sur cette clé Redis, le service web (qui a le socket) crée les
+# conteneurs, puis le worker attend que le tunnel soit joignable jusqu'à ce délai. Généreux car le
+# tout premier démarrage inclut le build de l'image wapiti-endpoint ; les suivants prennent ~15-25 s.
+OOB_START_KEY = "penforge:oob_start"
+OOB_START_TIMEOUT = int(os.environ.get("OOB_START_TIMEOUT", "120"))
+# Arrêt auto de l'infra OOB : délai d'inactivité (aucun scan actif) après lequel le service web
+# stoppe cloudflared + wapiti-endpoint, fermant le tunnel public. Les conteneurs sont stoppés (pas
+# supprimés) : le prochain step OOB les relance instantanément.
+OOB_IDLE_STOP_S = int(os.environ.get("OOB_IDLE_STOP_S", "120"))
 
 # SauceNAO (optionnel — 200 req/jour avec un compte gratuit)
 SAUCENAO_API_KEY = os.environ.get("SAUCENAO_API_KEY", "")
@@ -212,4 +244,7 @@ VIGOLIUM_API_KEY = os.environ.get("VIGOLIUM_API_KEY", "")
 CAIDO_ENABLED = os.environ.get("CAIDO_ENABLED", "") not in ("", "0", "false")
 CAIDO_GRAPHQL_URL = os.environ.get("CAIDO_GRAPHQL_URL", "")
 CAIDO_PAT = os.environ.get("CAIDO_PAT", "")
+# Proxy HTTP Caido (ex. http://172.18.0.1:8081) : route le trafic des navigations Playwright
+# (step playwright_browse). Vide = step non applicable.
+CAIDO_PROXY_URL = os.environ.get("CAIDO_PROXY_URL", "")
 
