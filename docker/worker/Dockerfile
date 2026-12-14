@@ -184,7 +184,7 @@ RUN groupadd -g ${PENTEST_GID} pentest && \
 
 COPY --chown=pentest:pentest a2sv-overrides/ /src/a2sv/module/
 
-COPY --chown=pentest:pentest scripts/ioc_extract.py scripts/scanvulns.py /src/
+COPY --chown=pentest:pentest scripts/ioc_extract.py scripts/scanvulns.py scripts/check_tools.py /src/
 
 COPY scripts/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

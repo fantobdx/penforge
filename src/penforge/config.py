@@ -27,7 +27,7 @@ SERVICE_BRUTEFORCE_COMBOS = {
 NUCLEI_TEMPLATES_DIR = os.environ.get("NUCLEI_TEMPLATES_DIR", "/opt/nuclei-templates")
 
 # Limites de crawl
-FFUF_MAX_URLS = int(os.environ.get("FFUF_MAX_URLS", "20"))
+FFUF_MAX_URLS = int(os.environ.get("FFUF_MAX_URLS", "5"))
 SQLMAP_MAX_URLS = int(os.environ.get("SQLMAP_MAX_URLS", "40"))
 TRUFFLEHOG_MAX_URLS = int(os.environ.get("TRUFFLEHOG_MAX_URLS", "50"))
 SPLOITCTL_MAX_TERMS = int(os.environ.get("SPLOITCTL_MAX_TERMS", "1000"))
@@ -245,4 +245,7 @@ CAIDO_PAT = os.environ.get("CAIDO_PAT", "")
 CAIDO_PROXY_URL = os.environ.get("CAIDO_PROXY_URL", "")
 # Nombre maximal d'URLs du crawl katana visitées par le navigateur via le proxy Caido (mode browse).
 PLAYWRIGHT_BROWSE_MAX_URLS = int(os.environ.get("PLAYWRIGHT_BROWSE_MAX_URLS", "200"))
+# Délai minimal (secondes) entre deux tentatives d'authentification Caido après un échec : évite de
+# relancer le device-code flow à chaque requête pendant une panne.
+CAIDO_AUTH_RETRY_COOLDOWN = int(os.environ.get("CAIDO_AUTH_RETRY_COOLDOWN", "60"))
 
